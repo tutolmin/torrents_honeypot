@@ -80,6 +80,7 @@ The advisory daemon settings suggestion is JSON, which does not permit comments;
 - **Aggregate ceiling:** `traffic_shaping_aggregate_rate_mbit` (default `300`, positive integer) caps all shaped traffic in the HTB class above the buckets. Unshaped traffic is outside that cap.
 - **Bounded state:** Each bucket TBF uses a bounded `64kb` queue limit (and classes share the aggregate HTB ceiling), avoiding unbounded backlog across buckets. The hierarchy itself creates one HTB class and one TBF qdisc per bucket (1024 of each by default), which is a static kernel object cost visible in `tc`. No helper daemon, eBPF program, custom kernel module, or new service is used.
 - **Disable/destroy lifecycle:** With `manage_traffic_shaping = false`, apply removes the guard marker and hierarchy; if `manage_tc = true` it applies `tc_qdisc`, otherwise it restores the pre-shaper root qdisc recorded in the marker/state (or kernel default when the current root is the module shaper and no record exists). `terraform destroy` runs the same cleanup by invoking `torrent-host-apply.sh destroy`. Re-enabling shaping records the current root as the new pre-shaper origin if none is recorded.
+- **Operator monitoring:** See [`MONITORING.md`](MONITORING.md) for read-only `tc`/`ss` commands to inspect bucket handle coverage, HTB direct-queue bypass, per-bucket rates/deltas, burst versus sustained behavior, and shaped versus ephemeral peer connections.
 
 ### Advisory daemon settings suggestion
 
