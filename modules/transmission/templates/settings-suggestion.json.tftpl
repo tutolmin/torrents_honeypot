@@ -1,0 +1,18 @@
+{
+  "metadata": {
+    "managed-by": "terraform",
+    "environment": "prod",
+    "project": "torrent-performance-optimization"
+  },
+  "advisory_only": true,
+  "target_file": "${daemon_settings_file}",
+  "instructions": "ADVISORY ONLY: Review these suggested Transmission daemon settings and apply them manually in Portainer. Merge only the suggested_settings keys; keep RPC authentication, credentials, paths, PUID/PGID, encryption, speed limits, and all unrelated settings unchanged. Terraform never reads or modifies target_file.",
+  "suggested_settings": {
+    "cache-size-mb": ${suggested_cache_size_mb},
+    "download-queue-size": ${suggested_download_queue_size},
+    "peer-limit-global": ${suggested_peer_limit_global},
+    "peer-limit-per-torrent": ${suggested_peer_limit_per_torrent},
+    "peer-port": ${peer_port},
+    "rpc-port": ${rpc_port}
+  }
+}

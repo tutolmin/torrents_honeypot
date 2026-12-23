@@ -1,0 +1,11 @@
+${metadata_header}
+# Load the module-owned nftables table at boot after the base ruleset.
+# /etc/nftables.conf is not modified; this appends an ExecStart to nftables.service
+# and orders the service before Docker so Docker rules are not flushed.
+
+[Unit]
+Description=Load Transmission-optimized nftables table
+Before=docker.service
+
+[Service]
+ExecStart=/usr/sbin/nft -f ${nftables_file}

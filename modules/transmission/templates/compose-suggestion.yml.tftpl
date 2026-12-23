@@ -1,0 +1,20 @@
+${metadata_header}
+# ADVISORY ONLY - review and apply through Portainer.
+# Terraform does not create, update, restart, or remove the Transmission container
+# or its settings.json. Keep the existing PUID and PGID values from your stack.
+
+services:
+  transmission:
+    # Recommended: host networking lets the host net.* sysctl tuning apply.
+    # When using host networking, remove published ports entries for the peer and
+    # RPC ports from the Portainer stack; the service binds directly on the host.
+    network_mode: ${network_mode}
+    ulimits:
+      nofile:
+        soft: ${nofile_soft}
+        hard: ${nofile_hard}
+    logging:
+      driver: json-file
+      options:
+        max-size: "${log_max_size}"
+        max-file: "${log_max_file}"

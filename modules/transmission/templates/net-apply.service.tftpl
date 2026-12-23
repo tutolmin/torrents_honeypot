@@ -1,0 +1,14 @@
+${metadata_header}
+[Unit]
+Description=Apply Transmission host network tuning (${interface})
+After=network-pre.target sys-subsystem-net-devices-${interface}.device
+BindsTo=sys-subsystem-net-devices-${interface}.device
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/torrent-net-apply
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target sys-subsystem-net-devices-${interface}.device
