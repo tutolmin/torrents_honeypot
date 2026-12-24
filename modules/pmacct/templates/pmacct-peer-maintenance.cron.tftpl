@@ -1,0 +1,4 @@
+${metadata_header}
+SHELL=/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+${cleanup_schedule} root ${maintenance_script_path} maintain 2>&1 | /usr/bin/logger -t pmacct-peer-maintenance; ${maintenance_script_path} export --window 1h --output ${ips_export_path} 2>&1 | /usr/bin/logger -t pmacct-peer-maintenance; ${port_scan_script_path} 2>&1 | /usr/bin/logger -t pmacct-peer-maintenance

@@ -1,0 +1,202 @@
+# pmacct Terraform Module
+
+Terraform module that installs and configures `pmacctd` on the on-premises Docker host to observe Transmission peer connection attempts (TCP SYN to destination port `51414` on `enp3s0`) and maintain a deduplicated local SQLite store of source IPs with their latest `last_seen` timestamp.
+
+The module renders all host artifacts, applies them transactionally through a staged host-apply orchestrator, verifies the running service and database schema, schedules a maintenance script that aggregates `pmacctd` raw rows into `peers`, prunes expired entries, reports unique-IP counts, and exports hourly peer IPs to `/tmp/ips.txt`, and schedules a lock-protected `nmap` port scanner that records open TCP ports per peer IP in a SQLite `ports` table.
+
+## How It Works
+
+- `pmacctd` listens on `var.interface` (`enp3s0`) with the BPF filter:
+  ```text
+  tcp and dst port <peer_port> and tcp[tcpflags] & tcp-syn != 0 and tcp[tcpflags] & tcp-ack == 0
+  ```
+- Captured packets are aggregated by `src_host` and written by `pmacctd` to the standard SQLite accounting table `acct` (`sql_table_version: 1`, `sql_history: 1m`, `sql_refresh_time: 60`, `timestamps_since_epoch: true`). The rendered config sets `sql_optimize_clauses: true` so `pmacctd` generates SQL only for the configured primitives instead of all default L2/VLAN columns, which are not present in the minimal `acct` schema (without it, recent pmacct builds can log `no such column: vlan_in` and insert no rows).
+- The maintenance utility contains the transactional raw-to-target ingest:
+  1. selects closed raw `acct` rows older than a 120-second grace period (older than the active pmacct time bin);
+  2. aggregates by source IP and upserts into `peers(ip PRIMARY KEY, last_seen)` with monotonic `last_seen = MAX(existing, new)`;
+  3. deletes only the raw rows that were processed, all inside one `BEGIN IMMEDIATE` SQLite transaction with WAL mode and `busy_timeout`;
+  4. deletes `peers` older than `retention_hours`;
+  5. reports rolling unique-IP counts for 1 hour, 1 day, and 1 week.
+- A cron entry (default `15 * * * *`, hourly) runs as root on the same line, logging every command's output/errors through `/usr/bin/logger -t pmacct-peer-maintenance`:
+  1. `pmacct-peer-maintenance maintain`;
+  2. `pmacct-peer-maintenance export --window 1h --output /tmp/ips.txt`;
+  3. `/usr/local/sbin/pmacct-port-scan`.
+- The port scanner maintains a PID lock at `/tmp/pmacct-port-scan.lock`, rotates `/tmp/ips_pending.txt` to `/tmp/ips_checked.txt`, replaces `/tmp/ips_pending.txt` with the fresh `/tmp/ips.txt` export, runs `nmap` against the configured `scan_ports`, parses open TCP ports from grepable output, and upserts `(ip, port, checked_at)` rows into SQLite `ports`.
+- `pmacctd` runs as a module-owned `pmacctd.service` with `Restart=on-failure`, minimal `CAP_NET_RAW` capabilities, systemd hardening, and journald logging.
+- Preflight, apply, rollback, and destroy are implemented in `/var/lib/pmacct/rendered/host-apply.sh`. Preflight is read-only; apply snapshots prior module files/state, stops the running service while applying the SQLite schema (preventing pmacctd write-lock contention), and rolls back on failure; destroy removes module-owned files and stops/disables the module-owned service while preserving SQLite data.
+
+### Managed Paths
+
+| Purpose | Path |
+|---|---|
+| Staged rendered artifacts | `/var/lib/pmacct/rendered/` |
+| SQLite database (default) | `/var/lib/pmacct/peers.db` |
+| Runtime state | `/var/lib/pmacct/state.json` |
+| Rollback snapshot | `/var/lib/pmacct/snapshot/` |
+| `pmacctd` config (default) | `/etc/pmacct/pmacctd.conf` |
+| Maintenance script | `/usr/local/sbin/pmacct-peer-maintenance` |
+| Port scanner script | `/usr/local/sbin/pmacct-port-scan` |
+| Port scanner lock file | `/tmp/pmacct-port-scan.lock` |
+| Port scanner input/pending/checked lists | `/tmp/ips.txt`, `/tmp/ips_pending.txt`, `/tmp/ips_checked.txt` |
+| Port scanner nmap output | `/tmp/nmap.out` |
+| Cron file | `/etc/cron.d/pmacct-peer-maintenance` |
+| Hourly IP export output | `/tmp/ips.txt` |
+| Systemd unit | `/etc/systemd/system/pmacctd.service` |
+
+## Usage
+
+```hcl
+module "pmacct" {
+  source = "./modules/pmacct"
+
+  interface           = "enp3s0"
+  peer_port           = 51414
+  sqlite_db_path      = "/var/lib/pmacct/peers.db"
+  retention_hours     = 168
+  cleanup_schedule    = "15 * * * *"
+  pmacctd_config_path = "/etc/pmacct/pmacctd-peer.conf"
+  scan_ports          = "22,80,443"
+}
+```
+
+All inputs have defaults matching the specification, so the module can be applied with an empty configuration:
+
+```hcl
+module "pmacct" {
+  source = "./modules/pmacct"
+}
+```
+
+> **Existing config path:** preflight refuses to overwrite an existing file at `pmacctd_config_path` unless it carries the module ownership metadata. If the distribution package already provides `/etc/pmacct/pmacctd.conf`, either move it aside before applying or choose a dedicated path such as `/etc/pmacct/pmacctd-peer.conf`.
+
+## Inputs
+
+| Name | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `interface` | `string` | no | `enp3s0` | Network interface monitored by `pmacctd` |
+| `peer_port` | `number` | no | `51414` | Destination TCP port used in the SYN-attempt BPF filter (`1..65535`) |
+| `sqlite_db_path` | `string` | no | `/var/lib/pmacct/peers.db` | Absolute local SQLite database path |
+| `retention_hours` | `number` | no | `168` | Hours to retain peer rows before cleanup (`1..8760`) |
+| `cleanup_schedule` | `string` | no | `15 * * * *` | Five-field cron schedule for maintenance, export, and port scanning |
+| `pmacctd_config_path` | `string` | no | `/etc/pmacct/pmacctd.conf` | Absolute path for rendered `pmacctd` config |
+| `scan_ports` | `string` | no | `22` | Port specification passed to `nmap -p`; accepts nmap syntax such as `22`, `22,80,443`, `8000-8100`, or `22,80-82,443`. No validation is applied; the operator is responsible for valid nmap syntax. |
+
+The BPF filter is derived from `peer_port` and is not a free-form input.
+
+## Outputs
+
+| Name | Description |
+|---|---|
+| `pmacctd_config_path` | Path to the managed `pmacctd` configuration file |
+| `sqlite_db_path` | Path to the local SQLite database |
+| `maintenance_script_path` | Path to the maintenance/cleanup/count/export script |
+| `cron_file_path` | Path to the managed cron file |
+| `cleanup_schedule` | Applied five-field cron schedule |
+| `retention_hours` | Applied retention period in hours |
+| `pmacctd_service_enabled` | Whether the `pmacctd` systemd service is enabled |
+| `host_changes_applied` | Whether host changes applied and verified successfully |
+| `managed_files` | Persistent module-managed configuration/script/cron/unit files (including `/usr/local/sbin/pmacct-port-scan`) |
+
+Live unique-IP counts and port results are queried through SQLite/maintenance CLI rather than Terraform outputs.
+
+## Maintenance CLI
+
+The installed script is `/usr/local/sbin/pmacct-peer-maintenance` (also exposed as `maintenance_script_path`):
+
+```bash
+# Cron/default action: ingest closed raw rows, prune old peers, print 1h/1d/1w counts
+sudo /usr/local/sbin/pmacct-peer-maintenance maintain
+
+# Count unique IPs for a rolling window
+sudo /usr/local/sbin/pmacct-peer-maintenance count --window 1h
+sudo /usr/local/sbin/pmacct-peer-maintenance count --window 1d
+sudo /usr/local/sbin/pmacct-peer-maintenance count --window 1w
+sudo /usr/local/sbin/pmacct-peer-maintenance count --window 24
+sudo /usr/local/sbin/pmacct-peer-maintenance count --window 1d --json
+# {"window_hours":24,"unique_ips":123}
+
+# Export unique IPs for a rolling window to a plain text file (one IP per line)
+sudo /usr/local/sbin/pmacct-peer-maintenance export --window 1h --output /var/lib/pmacct/peers-1h.txt
+sudo /usr/local/sbin/pmacct-peer-maintenance export --window 1d --output=/var/lib/pmacct/peers-1d.txt
+# export: window_hours=24 exported_ips=123 output=/var/lib/pmacct/peers-1d.txt
+```
+
+Notes:
+
+- `--window` accepts `1h`, `1d`, `1w`, or a positive integer number of hours (`1..8760`).
+- Counts and exports represent unique IPs whose latest attempt (`last_seen`) is within the rolling window ending at query time. Queries for windows longer than `retention_hours` cannot be complete.
+- `export` writes one IP per line, sorted by IP, with no duplicates; an empty window writes an empty file. The file is created atomically via a restrictive `0600` temporary file in the destination directory and renamed into place, so a failed export leaves any existing target intact.
+- `--output` must not be a directory or symlink, must have an existing writable parent directory, and must not resolve to the SQLite database path.
+- Invalid arguments, missing/unwritable databases or output directories, lock timeouts, and SQL failures print a stderr error and return a non-zero exit code.
+- The cron entry automatically runs `export --window 1h --output /tmp/ips.txt` after `maintain`, so `/tmp/ips.txt` is refreshed hourly with root-owned `0600` permissions, one IP per line.
+- `maintain` processes only raw rows older than 120 seconds so it does not delete rows from the still-open `pmacctd` 1-minute history bin.
+
+## Port Scanner
+
+The installed scanner is `/usr/local/sbin/pmacct-port-scan` (executed by cron after the hourly export):
+
+- Acquires `/tmp/pmacct-port-scan.lock` atomically with no-clobber semantics, root-owned mode `0600`, containing its own PID. If an existing lock names an active process, the scanner exits with code `3` without touching other files. A stale/invalid/inactive PID lock is removed as stale. The lock is removed on normal and error exits.
+- Rejects symlinks and non-regular files for the lock and `/tmp/ips.txt`, `/tmp/ips_pending.txt`, `/tmp/ips_checked.txt`, `/tmp/nmap.out`. Rotated lists and nmap output are root-owned mode `0600`.
+- Rotation and edge cases:
+  - copies `/tmp/ips_pending.txt` to `/tmp/ips_checked.txt` (overwrite), preserving the previous iteration as the exclusion list; if pending is missing, creates an empty checked list;
+  - copies `/tmp/ips.txt` to `/tmp/ips_pending.txt` (overwrite); if `/tmp/ips.txt` is missing, exits non-zero after releasing the lock without scanning;
+  - if pending is empty or no IP remains after excluding `/tmp/ips_checked.txt`, skips nmap and exits `0`.
+- Runs:
+  ```bash
+  sudo nmap -Pn -p "$SCAN_PORTS" -d -n -iL /tmp/ips_pending.txt --excludefile /tmp/ips_checked.txt -T4 -oG /tmp/nmap.out
+  ```
+  `scan_ports` is not validated by the module; comment examples in the script document valid nmap `-p` syntax.
+- Parses grepable `/tmp/nmap.out` lines matching `Host: <IP> ()  Ports: ...`, extracts every `<PORT>/open/tcp/...` entry, ignores closed/filtered/non-open entries, and validates extracted hosts/ports before generating SQL.
+- Upserts all results in a single `BEGIN IMMEDIATE` SQLite transaction with `busy_timeout=5000`:
+  ```sql
+  INSERT INTO ports(ip, port, checked_at) VALUES (<ip>, <port>, <timestamp>)
+  ON CONFLICT(ip, port) DO UPDATE SET checked_at = excluded.checked_at;
+  ```
+  Existing `acct` and `peers` rows are preserved. Empty open-port results still exit `0`.
+- Logs only concise summaries/errors (for example `port-scan: scanned_hosts=N open_ports=N upserted=N`), never the IP list; cron forwards scanner output through `logger -t pmacct-peer-maintenance`.
+
+The SQLite schema includes:
+
+```sql
+CREATE TABLE IF NOT EXISTS ports (
+    ip TEXT NOT NULL,
+    port INTEGER NOT NULL,
+    checked_at INTEGER NOT NULL,
+    PRIMARY KEY (ip, port)
+);
+```
+
+## Requirements
+
+| Component | Version / Constraint |
+|---|---|
+| Terraform | `>= 1.6, < 2.0` |
+| `hashicorp/local` | `~> 2.5` |
+| `hashicorp/null` | `~> 3.2` |
+| Host prerequisites | `pmacctd` with SQLite support, `sqlite3`, cron, systemd, `logger`, `ip`, `nmap`, `sudo`, and standard shell utilities (`awk`, `head`, `tr`, `mktemp`, `install`, `chown`, `chmod`, `mv`, `date`, `grep`, `sed`) |
+
+OS package installation/upgrade is out of scope; preflight verifies prerequisites read-only and fails clearly if missing.
+
+## Security
+
+- Local-only SQLite storage; no network database listener.
+- Restrictive file permissions (`0600` database, root-owned module files/directories, no world-writable module paths, root-owned `0600` scanner `/tmp` files).
+- The scanner rejects symlinks/non-regular files, acquires the lock atomically/no-clobber, and suppresses verbose nmap output so journal logs contain only concise summaries/errors without IP lists.
+- `scan_ports` is intentionally passed to nmap without Terraform validation per documented waiver; operator is responsible for valid syntax.
+- `pmacctd` runs under a hardened systemd unit with `Restart=on-failure`, `NoNewPrivileges=true`, minimal `CAP_NET_RAW` capabilities, `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, and `ReadWritePaths` limited to the SQLite directory.
+- Input paths, interface, port, retention range, and cron schedule are validated in Terraform and revalidated in shell preflight/apply.
+- The module never reads or modifies `/opt/containers/transmission/data/settings.json`, the Transmission container, or existing traffic-shaping configuration.
+- Generated host files carry the required `managed-by=terraform`, `environment=prod`, and `project=torrent-performance-optimization` metadata headers.
+
+## Validation
+
+Run from the repository root or module directory:
+
+```bash
+terraform fmt -check -recursive
+terraform init -backend=false
+terraform validate
+terraform plan -input=false -out=/tmp/opencode/pmacct.tfplan
+```
+
+Use a non-`.tf` plan file path so Terraform does not load the binary plan as configuration. Template syntax can be checked after rendering with `bash -n` on `pmacct-peer-maintenance`, `pmacct-port-scan`, and `host-apply.sh`; SQLite behavior and scanner lock/rotation/parser/upsert behavior can be tested with `sqlite3` and controlled temporary fixtures.

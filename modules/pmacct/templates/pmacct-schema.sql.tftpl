@@ -1,0 +1,32 @@
+${metadata_header}
+PRAGMA journal_mode=WAL;
+PRAGMA busy_timeout=5000;
+
+CREATE TABLE IF NOT EXISTS acct (
+    mac_src TEXT NOT NULL DEFAULT '0:0:0:0:0:0',
+    mac_dst TEXT NOT NULL DEFAULT '0:0:0:0:0:0',
+    ip_src TEXT NOT NULL DEFAULT '0.0.0.0',
+    ip_dst TEXT NOT NULL DEFAULT '0.0.0.0',
+    src_port INTEGER NOT NULL DEFAULT 0,
+    dst_port INTEGER NOT NULL DEFAULT 0,
+    ip_proto TEXT NOT NULL DEFAULT '0',
+    packets INTEGER NOT NULL,
+    bytes INTEGER NOT NULL,
+    stamp_inserted INTEGER NOT NULL,
+    stamp_updated INTEGER,
+    PRIMARY KEY (mac_src, mac_dst, ip_src, ip_dst, src_port, dst_port, ip_proto, stamp_inserted)
+);
+
+CREATE TABLE IF NOT EXISTS peers (
+    ip TEXT PRIMARY KEY,
+    last_seen INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_peers_last_seen ON peers(last_seen);
+
+CREATE TABLE IF NOT EXISTS ports (
+    ip TEXT NOT NULL,
+    port INTEGER NOT NULL,
+    checked_at INTEGER NOT NULL,
+    PRIMARY KEY (ip, port)
+);

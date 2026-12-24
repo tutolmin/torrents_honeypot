@@ -1,0 +1,17 @@
+${metadata_header}
+daemonize: false
+pcap_interface: ${interface}
+pcap_filter: tcp and dst port ${peer_port} and tcp[tcpflags] & tcp-syn != 0 and tcp[tcpflags] & tcp-ack == 0
+plugins: sqlite3[peer_ingest]
+aggregate[peer_ingest]: src_host
+sql_db[peer_ingest]: ${sqlite_db_path}
+sql_table[peer_ingest]: acct
+sql_table_version[peer_ingest]: 1
+sql_refresh_time[peer_ingest]: 60
+sql_history[peer_ingest]: 1m
+sql_history_roundoff[peer_ingest]: m
+sql_startup_delay[peer_ingest]: 5
+! Limit generated SQL to configured primitives so pmacct does not add L2/VLAN columns
+! absent from the minimal acct schema.
+sql_optimize_clauses: true
+timestamps_since_epoch: true

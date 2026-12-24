@@ -1,0 +1,290 @@
+#!/usr/bin/env bash
+${metadata_header}
+set -Eeuo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+
+DB_PATH="${sqlite_db_path}"
+RETENTION_HOURS="${retention_hours}"
+RAW_INGEST_GRACE_SECONDS=120
+SQLITE_BUSY_TIMEOUT_MS=5000
+EXPORT_TMP_FILE=""
+
+err() {
+  printf 'ERROR: %s\n' "$*" >&2
+}
+
+die() {
+  err "$*"
+  exit 1
+}
+
+usage() {
+  cat <<'EOF'
+Usage:
+  pmacct-peer-maintenance [maintain]
+  pmacct-peer-maintenance count --window <1h|1d|1w|N> [--json]
+  pmacct-peer-maintenance export --window <1h|1d|1w|N> --output <path>
+
+Commands:
+  maintain  Ingest closed pmacct raw rows, prune expired peers, print rolling counts
+  count     Print unique peer count for a rolling window (hours or h/d/w suffix)
+  export    Write unique peer IPs for a rolling window to a plain text file (one IP per line)
+EOF
+}
+
+validate_config() {
+  case "$RETENTION_HOURS" in
+    ''|*[!0-9]*) die "retention_hours must be a positive integer." ;;
+  esac
+  if [ "$RETENTION_HOURS" -lt 1 ] || [ "$RETENTION_HOURS" -gt 8760 ]; then
+    die "retention_hours must be between 1 and 8760."
+  fi
+}
+
+require_sqlite() {
+  command -v sqlite3 >/dev/null 2>&1 || die "sqlite3 is required but not installed or not on PATH."
+  [ -e "$DB_PATH" ] || die "SQLite database not found: $DB_PATH"
+  [ -f "$DB_PATH" ] || die "SQLite database path is not a regular file: $DB_PATH"
+  [ -r "$DB_PATH" ] || die "SQLite database is not readable: $DB_PATH"
+}
+
+sqlite_query() {
+  sqlite3 -bail -cmd ".timeout $SQLITE_BUSY_TIMEOUT_MS" -separator '|' "$DB_PATH" "$1"
+}
+
+parse_window_hours() {
+  local window="$1" number suffix
+  if [[ ! "$window" =~ ^([0-9]+)([hdw]?)$ ]]; then
+    die "invalid window '$window': expected 1h, 1d, 1w, or a positive number of hours."
+  fi
+  number=$((10#$${BASH_REMATCH[1]}))
+  suffix="$${BASH_REMATCH[2]}"
+  case "$suffix" in
+    ''|h) ;;
+    d) number=$((number * 24)) ;;
+    w) number=$((number * 168)) ;;
+  esac
+  if [ "$number" -lt 1 ] || [ "$number" -gt 8760 ]; then
+    die "window hours must be between 1 and 8760."
+  fi
+  printf '%s\n' "$number"
+}
+
+run_count() {
+  local window="" json=false arg hours now cutoff count
+  while [ $# -gt 0 ]; do
+    arg="$1"
+    case "$arg" in
+      --window)
+        [ $# -ge 2 ] || die "--window requires a value."
+        window="$2"
+        shift 2
+        ;;
+      --window=*)
+        window="$${arg#*=}"
+        shift
+        ;;
+      --json)
+        json=true
+        shift
+        ;;
+      *)
+        err "unknown count argument: $arg"
+        usage >&2
+        exit 2
+        ;;
+    esac
+  done
+  [ -n "$window" ] || {
+    err "count requires --window <1h|1d|1w|N>"
+    usage >&2
+    exit 2
+  }
+  hours=$(parse_window_hours "$window")
+  now=$(date -u +%s)
+  cutoff=$((now - hours * 3600))
+  require_sqlite
+  count=$(sqlite_query "SELECT COUNT(*) FROM peers WHERE last_seen >= $cutoff;")
+  case "$count" in
+    ''|*[!0-9]*) die "unexpected count result from SQLite: $count" ;;
+  esac
+  if [ "$json" = "true" ]; then
+    printf '{"window_hours":%d,"unique_ips":%d}\n' "$hours" "$count"
+  else
+    printf '%s\n' "$count"
+  fi
+}
+
+cleanup_export_tmp() {
+  if [ -n "$${EXPORT_TMP_FILE:-}" ]; then
+    rm -f -- "$EXPORT_TMP_FILE" 2>/dev/null || true
+  fi
+}
+
+validate_export_path() {
+  local output="$1" dir base db_real dir_real output_real
+  [ -n "$output" ] || die "--output requires a non-empty path."
+  case "$output" in
+    */) die "output path must be a file, not a directory: $output" ;;
+  esac
+  [ ! -L "$output" ] || die "output path must not be a symlink: $output"
+  [ ! -d "$output" ] || die "output path must not be a directory: $output"
+  dir=$(dirname -- "$output")
+  base=$(basename -- "$output")
+  [ -d "$dir" ] || die "output directory does not exist: $dir"
+  if [ ! -w "$dir" ] || [ ! -x "$dir" ]; then
+    die "output directory is not writable: $dir"
+  fi
+  db_real=$(readlink -f -- "$DB_PATH" 2>/dev/null || printf '%s' "$DB_PATH")
+  dir_real=$(readlink -f -- "$dir" 2>/dev/null || printf '%s' "$dir")
+  if [ "$dir_real" = "/" ]; then
+    output_real="/$base"
+  else
+    output_real="$dir_real/$base"
+  fi
+  [ "$output_real" != "$db_real" ] || die "output path must not be the SQLite database path: $output"
+}
+
+run_export() {
+  local window="" output="" arg hours now cutoff count export_dir
+  while [ $# -gt 0 ]; do
+    arg="$1"
+    case "$arg" in
+      --window)
+        [ $# -ge 2 ] || { err "--window requires a value."; usage >&2; exit 2; }
+        window="$2"
+        shift 2
+        ;;
+      --window=*)
+        window="$${arg#*=}"
+        shift
+        ;;
+      --output)
+        [ $# -ge 2 ] || { err "--output requires a value."; usage >&2; exit 2; }
+        output="$2"
+        shift 2
+        ;;
+      --output=*)
+        output="$${arg#*=}"
+        shift
+        ;;
+      *)
+        err "unknown export argument: $arg"
+        usage >&2
+        exit 2
+        ;;
+    esac
+  done
+  [ -n "$window" ] || { err "export requires --window <1h|1d|1w|N>"; usage >&2; exit 2; }
+  [ -n "$output" ] || { err "export requires --output <path>"; usage >&2; exit 2; }
+  hours=$(parse_window_hours "$window")
+  now=$(date -u +%s)
+  cutoff=$((now - hours * 3600))
+  require_sqlite
+  validate_export_path "$output"
+  export_dir=$(dirname -- "$output")
+
+  EXPORT_TMP_FILE=$(mktemp "$export_dir/.pmacct-export.XXXXXX") || die "failed to create temporary export file in $export_dir"
+  trap cleanup_export_tmp EXIT
+  chmod 0600 "$EXPORT_TMP_FILE" || die "failed to set permissions on temporary export file."
+  sqlite_query "SELECT ip FROM peers WHERE last_seen >= $cutoff ORDER BY ip;" > "$EXPORT_TMP_FILE"
+  count=$(wc -l < "$EXPORT_TMP_FILE" | tr -d '[:space:]')
+  case "$count" in
+    ''|*[!0-9]*) die "unexpected line count from temporary export file: $count" ;;
+  esac
+  mv -f -- "$EXPORT_TMP_FILE" "$output" || die "failed to move temporary export file into place: $output"
+  EXPORT_TMP_FILE=""
+  trap - EXIT
+  printf 'export: window_hours=%s exported_ips=%s output=%s\n' "$hours" "$count" "$output"
+}
+
+run_maintain() {
+  require_sqlite
+  local now closed_before retention_cutoff stats key value
+  local raw_rows=0 raw_ips=0 peers_upserted=0 raw_deleted=0 peers_pruned=0
+  local counts count_1h count_1d count_1w
+  now=$(date -u +%s)
+  closed_before=$((now - RAW_INGEST_GRACE_SECONDS))
+  retention_cutoff=$((now - RETENTION_HOURS * 3600))
+
+  stats=$(sqlite3 -bail -cmd ".timeout $SQLITE_BUSY_TIMEOUT_MS" -separator '|' "$DB_PATH" <<SQL
+BEGIN IMMEDIATE;
+CREATE TEMP TABLE processed_acct (
+    rid INTEGER PRIMARY KEY,
+    ip_src TEXT NOT NULL,
+    last_seen INTEGER NOT NULL
+);
+INSERT INTO processed_acct(rid, ip_src, last_seen)
+SELECT rowid, ip_src, COALESCE(stamp_updated, stamp_inserted)
+FROM acct
+WHERE stamp_inserted < $closed_before;
+SELECT 'raw_rows', COUNT(*) FROM processed_acct;
+SELECT 'raw_ips', COUNT(DISTINCT ip_src) FROM processed_acct;
+INSERT INTO peers(ip, last_seen)
+SELECT ip_src, MAX(last_seen)
+FROM processed_acct
+WHERE true
+GROUP BY ip_src
+ON CONFLICT(ip) DO UPDATE SET last_seen = MAX(peers.last_seen, excluded.last_seen);
+SELECT 'peers_upserted', changes();
+DELETE FROM acct WHERE rowid IN (SELECT rid FROM processed_acct);
+SELECT 'raw_deleted', changes();
+DELETE FROM peers WHERE last_seen < $retention_cutoff;
+SELECT 'peers_pruned', changes();
+COMMIT;
+SQL
+)
+
+  while IFS='|' read -r key value; do
+    case "$key" in
+      raw_rows) raw_rows="$value" ;;
+      raw_ips) raw_ips="$value" ;;
+      peers_upserted) peers_upserted="$value" ;;
+      raw_deleted) raw_deleted="$value" ;;
+      peers_pruned) peers_pruned="$value" ;;
+    esac
+  done <<< "$stats"
+
+  counts=$(sqlite_query "SELECT
+    (SELECT COUNT(*) FROM peers WHERE last_seen >= $((now - 3600))),
+    (SELECT COUNT(*) FROM peers WHERE last_seen >= $((now - 86400))),
+    (SELECT COUNT(*) FROM peers WHERE last_seen >= $((now - 604800)));")
+  IFS='|' read -r count_1h count_1d count_1w <<< "$counts"
+
+  printf 'maintain: raw_rows=%s raw_ips=%s peers_upserted=%s raw_deleted=%s peers_pruned=%s counts_1h=%s counts_1d=%s counts_1w=%s\n' \
+    "$raw_rows" "$raw_ips" "$peers_upserted" "$raw_deleted" "$peers_pruned" \
+    "$count_1h" "$count_1d" "$count_1w"
+}
+
+main() {
+  local command="$${1:-maintain}"
+  validate_config
+  case "$command" in
+    maintain)
+      [ $# -le 1 ] || {
+        err "maintain takes no arguments"
+        usage >&2
+        exit 2
+      }
+      run_maintain
+      ;;
+    count)
+      shift
+      run_count "$@"
+      ;;
+    export)
+      shift
+      run_export "$@"
+      ;;
+    -h|--help|help)
+      usage
+      ;;
+    *)
+      err "unknown command: $command"
+      usage >&2
+      exit 2
+      ;;
+  esac
+}
+
+main "$@"
