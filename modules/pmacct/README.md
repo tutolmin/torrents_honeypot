@@ -2,7 +2,7 @@
 
 Terraform module that installs and configures `pmacctd` on the on-premises Docker host to observe Transmission peer connection attempts (TCP SYN to destination port `51414` on `enp3s0`) and maintain a deduplicated local SQLite store of source IPs with their latest `last_seen` timestamp.
 
-The module renders all host artifacts, applies them transactionally through a staged host-apply orchestrator, verifies the running service and database schema, schedules a maintenance script that aggregates `pmacctd` raw rows into `peers`, prunes expired entries, reports unique-IP counts, and exports hourly peer IPs to `/tmp/ips.txt`, and schedules a lock-protected `nmap` port scanner that records open TCP ports per peer IP in a SQLite `ports` table.
+The module renders all host artifacts, applies them transactionally through a staged host-apply orchestrator, verifies the running service and database schema, schedules a maintenance script that aggregates `pmacctd` raw rows into `peers`, prunes expired entries, reports unique-IP counts, and exports hourly peer IPs to `/tmp/ips.txt`, and schedules a lock-protected `nmap` port scanner that records open TCP ports per peer IP in a SQLite `ports` table. It also installs a manually invoked, lock-protected SSH reconnaissance utility that runs `nmap` NSE `ssh-auth-methods`, records SSH version and password-capable targets in SQLite `targets`, and removes unreachable hosts from `ports` and `targets`.
 
 ## How It Works
 
@@ -22,6 +22,7 @@ The module renders all host artifacts, applies them transactionally through a st
   2. `pmacct-peer-maintenance export --window 1h --output /tmp/ips.txt`;
   3. `/usr/local/sbin/pmacct-port-scan`.
 - The port scanner maintains a PID lock at `/tmp/pmacct-port-scan.lock`, rotates `/tmp/ips_pending.txt` to `/tmp/ips_checked.txt`, replaces `/tmp/ips_pending.txt` with the fresh `/tmp/ips.txt` export, runs `nmap` against the configured `scan_ports`, parses open TCP ports from grepable output, and upserts `(ip, port, checked_at)` rows into SQLite `ports`.
+- The manual SSH scan utility `/usr/local/sbin/pmacct-ssh-scan` (not scheduled by cron) locks `/tmp/pmacct-ssh-scan.lock`, extracts IPs from `ports WHERE port = 22` to `/tmp/ips_22.txt`, runs `nmap -p22 -sV --script ssh-auth-methods --script-args="ssh.user=andrei" -iL /tmp/ips_22.txt -oX /tmp/ips_22.xml`, and delegates XML parsing/persistence to `/usr/local/sbin/pmacct-ssh-scan-parse`.
 - `pmacctd` runs as a module-owned `pmacctd.service` with `Restart=on-failure`, minimal `CAP_NET_RAW` capabilities, systemd hardening, and journald logging.
 - Preflight, apply, rollback, and destroy are implemented in `/var/lib/pmacct/rendered/host-apply.sh`. Preflight is read-only; apply snapshots prior module files/state, stops the running service while applying the SQLite schema (preventing pmacctd write-lock contention), and rolls back on failure; destroy removes module-owned files and stops/disables the module-owned service while preserving SQLite data.
 
@@ -36,6 +37,10 @@ The module renders all host artifacts, applies them transactionally through a st
 | `pmacctd` config (default) | `/etc/pmacct/pmacctd.conf` |
 | Maintenance script | `/usr/local/sbin/pmacct-peer-maintenance` |
 | Port scanner script | `/usr/local/sbin/pmacct-port-scan` |
+| SSH scan utility (manual) | `/usr/local/sbin/pmacct-ssh-scan` |
+| SSH scan parser helper | `/usr/local/sbin/pmacct-ssh-scan-parse` |
+| SSH scan lock file | `/tmp/pmacct-ssh-scan.lock` |
+| SSH scan input/output | `/tmp/ips_22.txt`, `/tmp/ips_22.xml` |
 | Port scanner lock file | `/tmp/pmacct-port-scan.lock` |
 | Port scanner input/pending/checked lists | `/tmp/ips.txt`, `/tmp/ips_pending.txt`, `/tmp/ips_checked.txt` |
 | Port scanner nmap output | `/tmp/nmap.out` |
@@ -95,7 +100,7 @@ The BPF filter is derived from `peer_port` and is not a free-form input.
 | `retention_hours` | Applied retention period in hours |
 | `pmacctd_service_enabled` | Whether the `pmacctd` systemd service is enabled |
 | `host_changes_applied` | Whether host changes applied and verified successfully |
-| `managed_files` | Persistent module-managed configuration/script/cron/unit files (including `/usr/local/sbin/pmacct-port-scan`) |
+| `managed_files` | Persistent module-managed configuration/script/helper/cron/unit files (including `/usr/local/sbin/pmacct-port-scan`, `/usr/local/sbin/pmacct-ssh-scan`, and `/usr/local/sbin/pmacct-ssh-scan-parse`) |
 
 Live unique-IP counts and port results are queried through SQLite/maintenance CLI rather than Terraform outputs.
 
@@ -164,7 +169,39 @@ CREATE TABLE IF NOT EXISTS ports (
     checked_at INTEGER NOT NULL,
     PRIMARY KEY (ip, port)
 );
+
+CREATE TABLE IF NOT EXISTS targets (
+    ip TEXT NOT NULL,
+    port INTEGER NOT NULL,
+    version TEXT NOT NULL,
+    PRIMARY KEY (ip, port)
+);
 ```
+
+## Manual SSH Scan Utility
+
+The installed utility is `/usr/local/sbin/pmacct-ssh-scan` with parser helper `/usr/local/sbin/pmacct-ssh-scan-parse`. It is manual only and is not referenced by cron:
+
+```bash
+sudo /usr/local/sbin/pmacct-ssh-scan
+```
+
+- Requires root, `sqlite3`, `nmap`, `python3` (standard library only), and standard shell utilities. Host apply preflight verifies `python3` and `nmap`.
+- Lock protocol on `/tmp/pmacct-ssh-scan.lock` matches the port scanner: symlink/non-regular locks are rejected; an existing lock naming an active PID exits with code `3` without modifying files or the database; invalid/inactive/stale locks are removed; the new lock is acquired atomically with no-clobber semantics, root-owned mode `0600`; the lock is removed on normal and error exits.
+- Extracts unique IPs from `SELECT DISTINCT ip FROM ports WHERE port = 22 ORDER BY ip` into `/tmp/ips_22.txt` (root-owned `0600`, symlink/non-regular rejected, written atomically). If no port-22 rows exist, an empty `/tmp/ips_22.txt` is created, `nmap` is skipped, the database is unchanged, and the utility exits `0`.
+- Runs exactly:
+  ```bash
+  nmap -p22 -sV --script ssh-auth-methods --script-args="ssh.user=andrei" -iL /tmp/ips_22.txt -oX /tmp/ips_22.xml
+  ```
+  `/tmp/ips_22.xml` is pre-created/validated as root-owned `0600` and symlink/non-regular paths are rejected. Nmap failure leaves the database unchanged.
+- The Python helper parses the XML with `xml.etree.ElementTree`: host status, open TCP port 22, `service` `product` + `version` (trimmed, empty if unknown), and all `ssh-auth-methods` `<table>`/`<elem>` methods. A host is available only when it is `up`, port 22 is `open`, and an `ssh-auth-methods` result is present; otherwise it is unavailable.
+- In one `BEGIN IMMEDIATE` SQLite transaction with `busy_timeout=5000`:
+  1. deletes all `targets` rows with `port = 22`;
+  2. deletes all rows for unavailable IPs from both `ports` and `targets`;
+  3. upserts `(ip, 22, version)` into `targets` only for available hosts whose methods include `password` (`ON CONFLICT(ip, port) DO UPDATE SET version = excluded.version`);
+  4. leaves `ports` rows for reachable hosts without `password` intact and preserves `acct`, `peers`, and unrelated rows.
+- `targets` stores only current password-capable hosts at completion and has no timestamp or `auth_methods` column. Malformed XML/parse/SQLite failures roll back the transaction and leave the database unchanged.
+- Logs only concise counts/status or errors (for example `ssh-scan: scanned_targets=N available=N password_targets=N unavailable_removed=N`), never IP lists or XML content.
 
 ## Requirements
 
@@ -173,7 +210,7 @@ CREATE TABLE IF NOT EXISTS ports (
 | Terraform | `>= 1.6, < 2.0` |
 | `hashicorp/local` | `~> 2.5` |
 | `hashicorp/null` | `~> 3.2` |
-| Host prerequisites | `pmacctd` with SQLite support, `sqlite3`, cron, systemd, `logger`, `ip`, `nmap`, `sudo`, and standard shell utilities (`awk`, `head`, `tr`, `mktemp`, `install`, `chown`, `chmod`, `mv`, `date`, `grep`, `sed`) |
+| Host prerequisites | `pmacctd` with SQLite support, `sqlite3`, `nmap`, `python3`, cron, systemd, `logger`, `ip`, and standard shell utilities (`awk`, `head`, `tr`, `mktemp`, `install`, `chown`, `chmod`, `mv`, `date`, `grep`, `sed`, `sudo`) |
 
 OS package installation/upgrade is out of scope; preflight verifies prerequisites read-only and fails clearly if missing.
 
@@ -182,6 +219,7 @@ OS package installation/upgrade is out of scope; preflight verifies prerequisite
 - Local-only SQLite storage; no network database listener.
 - Restrictive file permissions (`0600` database, root-owned module files/directories, no world-writable module paths, root-owned `0600` scanner `/tmp` files).
 - The scanner rejects symlinks/non-regular files, acquires the lock atomically/no-clobber, and suppresses verbose nmap output so journal logs contain only concise summaries/errors without IP lists.
+- The manual SSH scan utility applies the same lock/symlink/root-owned `0600` `/tmp` protections, uses parameterized SQLite statements in the Python helper, never emits IP lists in logs, and is not scheduled by cron.
 - `scan_ports` is intentionally passed to nmap without Terraform validation per documented waiver; operator is responsible for valid syntax.
 - `pmacctd` runs under a hardened systemd unit with `Restart=on-failure`, `NoNewPrivileges=true`, minimal `CAP_NET_RAW` capabilities, `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, and `ReadWritePaths` limited to the SQLite directory.
 - Input paths, interface, port, retention range, and cron schedule are validated in Terraform and revalidated in shell preflight/apply.
@@ -199,4 +237,4 @@ terraform validate
 terraform plan -input=false -out=/tmp/opencode/pmacct.tfplan
 ```
 
-Use a non-`.tf` plan file path so Terraform does not load the binary plan as configuration. Template syntax can be checked after rendering with `bash -n` on `pmacct-peer-maintenance`, `pmacct-port-scan`, and `host-apply.sh`; SQLite behavior and scanner lock/rotation/parser/upsert behavior can be tested with `sqlite3` and controlled temporary fixtures.
+Use a non-`.tf` plan file path so Terraform does not load the binary plan as configuration. Template syntax can be checked after rendering with `bash -n` on `pmacct-peer-maintenance`, `pmacct-port-scan`, `pmacct-ssh-scan`, and `host-apply.sh`, Python syntax check on `pmacct-ssh-scan-parse`, `sh -n` on the cron file, and SQLite behavior plus scanner lock/rotation/parser/upsert and SSH lock/extraction/XML/parser/transaction behavior can be tested with `sqlite3` and controlled temporary fixtures.

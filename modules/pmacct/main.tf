@@ -27,6 +27,8 @@ locals {
 
   maintenance_script_path = "/usr/local/sbin/pmacct-peer-maintenance"
   port_scan_script_path   = "/usr/local/sbin/pmacct-port-scan"
+  ssh_scan_script_path    = "/usr/local/sbin/pmacct-ssh-scan"
+  ssh_scan_parser_path    = "/usr/local/sbin/pmacct-ssh-scan-parse"
   ips_export_path         = "/tmp/ips.txt"
   cron_file_path          = "/etc/cron.d/pmacct-peer-maintenance"
   pmacctd_unit_path       = "/etc/systemd/system/pmacctd.service"
@@ -38,6 +40,8 @@ locals {
     var.pmacctd_config_path,
     local.maintenance_script_path,
     local.port_scan_script_path,
+    local.ssh_scan_script_path,
+    local.ssh_scan_parser_path,
     local.cron_file_path,
     local.pmacctd_unit_path,
   ])
@@ -86,6 +90,26 @@ resource "local_file" "port_scan_script" {
   directory_permission = "0755"
 }
 
+resource "local_file" "ssh_scan_script" {
+  filename = "${local.staging_dir}/pmacct-ssh-scan"
+  content = templatefile("${path.module}/templates/pmacct-ssh-scan.sh.tftpl", {
+    metadata_header      = local.metadata_header_hash
+    sqlite_db_path       = var.sqlite_db_path
+    ssh_scan_parser_path = local.ssh_scan_parser_path
+  })
+  file_permission      = "0755"
+  directory_permission = "0755"
+}
+
+resource "local_file" "ssh_scan_parser" {
+  filename = "${local.staging_dir}/pmacct-ssh-scan-parse"
+  content = templatefile("${path.module}/templates/pmacct-ssh-scan-parse.py.tftpl", {
+    metadata_header = local.metadata_header_hash
+  })
+  file_permission      = "0755"
+  directory_permission = "0755"
+}
+
 resource "local_file" "pmacctd_unit" {
   filename = "${local.staging_dir}/pmacctd.service"
   content = templatefile("${path.module}/templates/pmacctd.service.tftpl", {
@@ -122,6 +146,8 @@ resource "local_file" "host_apply_script" {
     pmacctd_config_path     = var.pmacctd_config_path
     maintenance_script_path = local.maintenance_script_path
     port_scan_script_path   = local.port_scan_script_path
+    ssh_scan_script_path    = local.ssh_scan_script_path
+    ssh_scan_parser_path    = local.ssh_scan_parser_path
     ips_export_path         = local.ips_export_path
     cron_file_path          = local.cron_file_path
     pmacctd_unit_path       = local.pmacctd_unit_path
@@ -142,10 +168,14 @@ locals {
     cleanup_schedule          = var.cleanup_schedule
     scan_ports                = var.scan_ports
     port_scan_script_path     = local.port_scan_script_path
+    ssh_scan_script_path      = local.ssh_scan_script_path
+    ssh_scan_parser_path      = local.ssh_scan_parser_path
     pmacctd_config_rendered   = local_file.pmacctd_config.content_sha256
     pmacct_schema_rendered    = local_file.pmacct_schema.content_sha256
     maintenance_rendered      = local_file.maintenance_script.content_sha256
     port_scan_rendered        = local_file.port_scan_script.content_sha256
+    ssh_scan_rendered         = local_file.ssh_scan_script.content_sha256
+    ssh_scan_parser_rendered  = local_file.ssh_scan_parser.content_sha256
     pmacctd_unit_rendered     = local_file.pmacctd_unit.content_sha256
     maintenance_cron_rendered = local_file.maintenance_cron.content_sha256
   }
@@ -163,6 +193,8 @@ resource "null_resource" "preflight" {
     local_file.pmacct_schema,
     local_file.maintenance_script,
     local_file.port_scan_script,
+    local_file.ssh_scan_script,
+    local_file.ssh_scan_parser,
     local_file.pmacctd_unit,
     local_file.maintenance_cron,
     local_file.host_apply_script,
@@ -183,6 +215,8 @@ resource "null_resource" "apply" {
     local_file.pmacct_schema,
     local_file.maintenance_script,
     local_file.port_scan_script,
+    local_file.ssh_scan_script,
+    local_file.ssh_scan_parser,
     local_file.pmacctd_unit,
     local_file.maintenance_cron,
     local_file.host_apply_script,

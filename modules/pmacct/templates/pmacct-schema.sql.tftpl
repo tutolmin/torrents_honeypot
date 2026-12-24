@@ -30,3 +30,10 @@ CREATE TABLE IF NOT EXISTS ports (
     checked_at INTEGER NOT NULL,
     PRIMARY KEY (ip, port)
 );
+
+CREATE TABLE IF NOT EXISTS targets (
+    ip TEXT NOT NULL,
+    port INTEGER NOT NULL,
+    version TEXT NOT NULL,
+    PRIMARY KEY (ip, port)
+);
