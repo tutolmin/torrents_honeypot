@@ -16,6 +16,8 @@ LOCK_FILE="/tmp/pmacct-ssh-scan.lock"
 IPS_FILE="/tmp/ips_22.txt"
 XML_FILE="/tmp/ips_22.xml"
 SQLITE_BUSY_TIMEOUT_MS=5000
+HOST_TIMEOUT="120s"
+SCRIPT_TIMEOUT="60s"
 LOCK_HELD=false
 TMP_FILE=""
 TARGET_COUNT=0
@@ -161,7 +163,7 @@ prepare_xml_output() {
 
 run_scan() {
   prepare_xml_output
-  if ! nmap -p22 -sV --script ssh-auth-methods --script-args="ssh.user=andrei" -iL /tmp/ips_22.txt -oX /tmp/ips_22.xml >/dev/null 2>&1; then
+  if ! nmap -p22 -sV --script ssh-auth-methods --script-args="ssh.user=andrei" --host-timeout "$HOST_TIMEOUT" --script-timeout "$SCRIPT_TIMEOUT" -iL /tmp/ips_22.txt -oX /tmp/ips_22.xml >/dev/null 2>&1; then
     die "nmap SSH scan failed."
   fi
   validate_regular_path "$XML_FILE" "nmap XML output"

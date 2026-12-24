@@ -22,7 +22,7 @@ The module renders all host artifacts, applies them transactionally through a st
   2. `pmacct-peer-maintenance export --window 1h --output /tmp/ips.txt`;
   3. `/usr/local/sbin/pmacct-port-scan`.
 - The port scanner maintains a PID lock at `/tmp/pmacct-port-scan.lock`, rotates `/tmp/ips_pending.txt` to `/tmp/ips_checked.txt`, replaces `/tmp/ips_pending.txt` with the fresh `/tmp/ips.txt` export, runs `nmap` against the configured `scan_ports`, parses open TCP ports from grepable output, and upserts `(ip, port, checked_at)` rows into SQLite `ports`.
-- The manual SSH scan utility `/usr/local/sbin/pmacct-ssh-scan` (not scheduled by cron) locks `/tmp/pmacct-ssh-scan.lock`, extracts IPs from `ports WHERE port = 22` to `/tmp/ips_22.txt`, runs `nmap -p22 -sV --script ssh-auth-methods --script-args="ssh.user=andrei" -iL /tmp/ips_22.txt -oX /tmp/ips_22.xml`, and delegates XML parsing/persistence to `/usr/local/sbin/pmacct-ssh-scan-parse`.
+- The manual SSH scan utility `/usr/local/sbin/pmacct-ssh-scan` (not scheduled by cron) locks `/tmp/pmacct-ssh-scan.lock`, extracts IPs from `ports WHERE port = 22` to `/tmp/ips_22.txt`, runs `nmap -p22 -sV --script ssh-auth-methods --script-args="ssh.user=andrei" --host-timeout 120s --script-timeout 60s -iL /tmp/ips_22.txt -oX /tmp/ips_22.xml`, and delegates XML parsing/persistence to `/usr/local/sbin/pmacct-ssh-scan-parse`.
 - `pmacctd` runs as a module-owned `pmacctd.service` with `Restart=on-failure`, minimal `CAP_NET_RAW` capabilities, systemd hardening, and journald logging.
 - Preflight, apply, rollback, and destroy are implemented in `/var/lib/pmacct/rendered/host-apply.sh`. Preflight is read-only; apply snapshots prior module files/state, stops the running service while applying the SQLite schema (preventing pmacctd write-lock contention), and rolls back on failure; destroy removes module-owned files and stops/disables the module-owned service while preserving SQLite data.
 
@@ -189,11 +189,12 @@ sudo /usr/local/sbin/pmacct-ssh-scan
 - Requires root, `sqlite3`, `nmap`, `python3` (standard library only), and standard shell utilities. Host apply preflight verifies `python3` and `nmap`.
 - Lock protocol on `/tmp/pmacct-ssh-scan.lock` matches the port scanner: symlink/non-regular locks are rejected; an existing lock naming an active PID exits with code `3` without modifying files or the database; invalid/inactive/stale locks are removed; the new lock is acquired atomically with no-clobber semantics, root-owned mode `0600`; the lock is removed on normal and error exits.
 - Extracts unique IPs from `SELECT DISTINCT ip FROM ports WHERE port = 22 ORDER BY ip` into `/tmp/ips_22.txt` (root-owned `0600`, symlink/non-regular rejected, written atomically). If no port-22 rows exist, an empty `/tmp/ips_22.txt` is created, `nmap` is skipped, the database is unchanged, and the utility exits `0`.
-- Runs exactly:
+- Runs:
   ```bash
-  nmap -p22 -sV --script ssh-auth-methods --script-args="ssh.user=andrei" -iL /tmp/ips_22.txt -oX /tmp/ips_22.xml
+  nmap -p22 -sV --script ssh-auth-methods --script-args="ssh.user=andrei" --host-timeout 120s --script-timeout 60s -iL /tmp/ips_22.txt -oX /tmp/ips_22.xml
   ```
   `/tmp/ips_22.xml` is pre-created/validated as root-owned `0600` and symlink/non-regular paths are rejected. Nmap failure leaves the database unchanged.
+- `nmap` has native per-host (`--host-timeout 120s`) and NSE per-script (`--script-timeout 60s`) limits so an unresponsive host or hung `ssh-auth-methods` probe cannot block the scan indefinitely. A timed-out host lacks the required `up` + open-port-22 + `ssh-auth-methods` result and is treated as unavailable by the parser (removed from `ports`/`targets`, not added to `targets`).
 - The Python helper parses the XML with `xml.etree.ElementTree`: host status, open TCP port 22, `service` `product` + `version` (trimmed, empty if unknown), and all `ssh-auth-methods` `<table>`/`<elem>` methods. A host is available only when it is `up`, port 22 is `open`, and an `ssh-auth-methods` result is present; otherwise it is unavailable.
 - In one `BEGIN IMMEDIATE` SQLite transaction with `busy_timeout=5000`:
   1. deletes all `targets` rows with `port = 22`;
