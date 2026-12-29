@@ -29,7 +29,7 @@ module "transmission" {
   source = "./modules/transmission"
 
   # All inputs have defaults; interface is the most commonly overridden value.
-  interface = "enp3s0"
+  interface = "enp4s0"
 }
 ```
 
@@ -46,8 +46,8 @@ Apply from the root configuration directory so the default relative `compose_sug
 | **ethtool** | Preflights `ethtool -g/-k/-c` support, rejects features fixed to a conflicting value, resolves `"max"` ring sizes from the adapter's pre-set maximums, and only issues SET calls when the current value differs from the target. Requested feature changes are passed to `ethtool -K` in one call so the driver can resolve dependencies (for example scatter-gather before TSO/GSO). Adaptive RX/TX coalescing is applied and verified when the adapter reports `on`/`off`; when the adapter reports `n/a`, preflight and apply log a warning and leave coalescing unchanged. |
 | **tc** | When traffic shaping is disabled, preflights qdisc availability and applies `tc qdisc replace dev <interface> root <tc_qdisc>` (default `fq_codel`). When `manage_traffic_shaping = true` (the default), the shaping hierarchy owns the root qdisc and plain `tc_qdisc` is not applied. |
 | **Traffic shaping** | Installs a static two-stage tc hierarchy only for matching IPv4 TCP egress from source port `peer_port` on `interface`: root `prio` with a default unshaped band, a `u32` filter matching IPv4/TCP/source-port `peer_port` into band `1:2`, an HTB aggregate parent/class capped at `traffic_shaping_aggregate_rate_mbit`, a `cls_flow` filter hashing destination IPv4 into fixed `traffic_shaping_buckets` classes, and one bounded TBF leaf per bucket (`rate traffic_shaping_rate_kbit`, `burst traffic_shaping_burst_mb`, `limit 64kb`). Bucket class and TBF handles are emitted as explicit contiguous hexadecimal IDs (`2:100..2:4ff` for 1024 buckets) because `tc` parses handles as hexadecimal; apply verifies every `cls_flow` target in that range exists, along with the root hierarchy, filter, HTB cap, expected class/TBF counts, and effective TBF rate/burst/limit bytes. Preflight checks the required tc modules and scalar ranges without mutating the host. |
-| **ethtool/tc/shaping persistence** | Installs root-owned `/usr/local/sbin/torrent-net-apply` and `/etc/systemd/system/torrent-net-apply.service` (oneshot, `RemainAfterExit=yes`), enabled and bound/ordered to `sys-subsystem-net-devices-<interface>.device` so settings are reapplied at every boot and device reappearance. The script respects the `manage_ethtool`, `manage_tc`, and `manage_traffic_shaping` toggles. Shaping is applied only while the root-owned guard marker `/var/lib/torrent-opt/traffic-shaping-owned` exists, so boot/service runs cannot silently reinstall the shaper after an explicit disable or destroy. |
-| **Compose suggestion** | Installs an advisory Compose file to `compose_suggestion_path` with metadata comments, recommended `network_mode`, `nofile` ulimits, and bounded `json-file` log rotation. It contains no `privileged` mode and no host PID setting, and preserves existing PUID/PGID configuration. Review and apply it in Portainer; it is never applied by Terraform. |
+| **ethtool/tc/shaping persistence** | Installs root-owned `/usr/local/sbin/torrent-net-apply` and `/etc/systemd/system/torrent-net-apply.service` (oneshot, `RemainAfterExit=yes`), enabled, ordered after `network-online.target` (`Wants=` and `After=`) so boot startup waits for NetworkManager/interface activation, and bound/ordered to `sys-subsystem-net-devices-<interface>.device` so settings are reapplied at every boot and device reappearance. The script respects the `manage_ethtool`, `manage_tc`, and `manage_traffic_shaping` toggles. Shaping is applied only while the root-owned guard marker `/var/lib/torrent-opt/traffic-shaping-owned` exists, so boot/service runs cannot silently reinstall the shaper after an explicit disable or destroy. |
+| **Compose suggestion** | Installs an advisory Compose file to `compose_suggestion_path` with metadata comments, recommended `network_mode`, container memory limits/reservation, relative CPU and block-I/O priorities, OOM-killer preference, `nofile` ulimits, and bounded `json-file` log rotation. It contains no `privileged` mode and no host PID setting, and preserves existing PUID/PGID configuration. Review and apply it in Portainer; it is never applied by Terraform. |
 | **Daemon settings suggestion** | Installs an advisory JSON wrapper to `settings_suggestion_path` (default `./rendered/transmission-settings.suggested.json`) with structured metadata, `advisory_only: true`, `target_file` (`daemon_settings_file`, default `/opt/containers/transmission/data/settings.json`), manual-merge instructions, and `suggested_settings` containing only performance/consistency keys (`cache-size-mb`, `download-queue-size`, `peer-limit-global`, `peer-limit-per-torrent`, `peer-port`, `rpc-port`). The live `settings.json` is never read or modified; RPC/auth/security keys, paths, and unrelated values are excluded. Review `suggested_settings` and merge manually in Portainer. |
 | **Transactional apply** | `null_resource.preflight` validates every enabled subsystem before any host change. `null_resource.apply` snapshots current runtime state and existing managed files into `/var/lib/torrent-opt/snapshot*`, optionally copies a timestamped backup to `/var/backups/torrent-opt/<timestamp>/`, preserves the recorded pre-shaper root qdisc for the guard marker, installs staged files atomically, applies and verifies each enabled subsystem, writes `/var/lib/torrent-opt/state.json` (including `traffic_shaping_applied` and the recorded pre-shaper root qdisc), and rolls back files and runtime state — including the previous root qdisc/shaper — on any failure. |
 | **Disabling a subsystem** | Setting `manage_sysctl`, `manage_nftables`, `manage_ethtool`/`manage_tc`, `manage_traffic_shaping`, `render_compose_suggestion`, or `render_settings_suggestion` to `false` removes module-owned persistent artifacts on the next apply: the module-owned sysctl file, the module-owned nftables table and files plus the unit drop-in (and disables `nftables.service` without stopping it), the `torrent-net-apply` script/unit (stopping and disabling the unit) when ethtool, tc, and shaping are all disabled, and the module-owned advisory Compose or daemon settings suggestion files. Files without the module metadata (text header or JSON `metadata` object) are left untouched. Disabling traffic shaping removes the guard marker and shaping hierarchy, reapplies `tc_qdisc` if `manage_tc` remains enabled, and otherwise restores the recorded pre-shaper root qdisc (or deletes the shaper root when no prior root was recorded). Other already-applied sysctl, ethtool, and plain tc runtime values are not restored to pre-module values; they remain in effect until reboot or manual change. |
@@ -57,10 +57,23 @@ Apply from the root configuration directory so the default relative `compose_sug
 The orchestrator is staged at `/var/lib/torrent-opt/rendered/torrent-host-apply.sh` and can also be invoked manually as root:
 
 ```bash
-/var/lib/torrent-opt/rendered/torrent-host-apply.sh preflight
-/var/lib/torrent-opt/rendered/torrent-host-apply.sh apply
-/var/lib/torrent-opt/rendered/torrent-host-apply.sh rollback
-/var/lib/torrent-opt/rendered/torrent-host-apply.sh destroy
+sudo /var/lib/torrent-opt/rendered/torrent-host-apply.sh preflight
+sudo /var/lib/torrent-opt/rendered/torrent-host-apply.sh apply
+sudo /var/lib/torrent-opt/rendered/torrent-host-apply.sh rollback
+sudo /var/lib/torrent-opt/rendered/torrent-host-apply.sh destroy
+```
+
+Both generated client scripts (`/usr/local/sbin/torrent-net-apply` and `/var/lib/torrent-opt/rendered/torrent-host-apply.sh`) support opt-in diagnostics and help:
+
+- `-h`/`--help` prints purpose, allowed commands/parameters, behavior, examples, and journal capture notes to stdout and exits `0` without side effects or root checks.
+- `-v`/`--verbose` emits extra `DEBUG:` diagnostics to stderr only; default output and exit codes are unchanged. Verbose output contains stage/path/configuration/count information only, never secrets, RPC credentials, or daemon settings file contents.
+- Unknown options/arguments, or a missing/extra `torrent-host-apply.sh` command, print an error and usage to stderr and exit `2`.
+- `torrent-net-apply.service` continues to invoke `/usr/local/sbin/torrent-net-apply` without arguments; pass `-v`/`--verbose` only for manual or diagnostic runs.
+- Capture verbose diagnostics in the system journal when needed:
+
+```bash
+sudo /usr/local/sbin/torrent-net-apply --verbose 2>&1 | /usr/bin/logger -t torrent-net-apply
+sudo /var/lib/torrent-opt/rendered/torrent-host-apply.sh preflight --verbose 2>&1 | /usr/bin/logger -t torrent-host-apply
 ```
 
 Every generated text host file carries a metadata header comment:
@@ -82,6 +95,30 @@ The advisory daemon settings suggestion is JSON, which does not permit comments;
 - **Disable/destroy lifecycle:** With `manage_traffic_shaping = false`, apply removes the guard marker and hierarchy; if `manage_tc = true` it applies `tc_qdisc`, otherwise it restores the pre-shaper root qdisc recorded in the marker/state (or kernel default when the current root is the module shaper and no record exists). `terraform destroy` runs the same cleanup by invoking `torrent-host-apply.sh destroy`. Re-enabling shaping records the current root as the new pre-shaper origin if none is recorded.
 - **Operator monitoring:** See [`MONITORING.md`](MONITORING.md) for read-only `tc`/`ss` commands to inspect bucket handle coverage, HTB direct-queue bypass, per-bucket rates/deltas, burst versus sustained behavior, and shaped versus ephemeral peer connections.
 
+### Advisory Compose resource suggestion
+
+`render_compose_suggestion = true` (the default) stages and installs `compose_suggestion_path` (default `./rendered/transmission-compose.suggested.yml`). The suggestion includes resource and priority guidance sized for a 16 GB host where Transmission is the primary service:
+
+```yaml
+services:
+  transmission:
+    network_mode: host
+    mem_limit: 8192m
+    mem_reservation: 4096m
+    cpu_shares: 2048
+    blkio_config:
+      weight: 1000
+    oom_score_adj: -500
+```
+
+- `mem_limit` (`suggested_mem_limit_mb`, default `8192`) caps container memory at 8 GiB, leaving half of a 16 GB host for the OS and other containers.
+- `mem_reservation` (`suggested_mem_reservation_mb`, default `4096`) is a soft 4 GiB guarantee under host memory pressure; keep it less than or equal to `mem_limit`.
+- `cpu_shares` (`suggested_cpu_shares`, default `2048`) is a relative CPU weight against Docker's default `1024`; it gives Transmission priority without a hard CPU cap.
+- `blkio_config.weight` (`suggested_blkio_weight`, default `1000`, valid range `10–1000`) raises relative block-I/O priority; actual scheduling depends on the host block device and I/O scheduler.
+- `oom_score_adj` (`suggested_oom_score_adj`, default `-500`, valid range `-1000–1000`) makes Transmission less likely to be OOM-killed under memory pressure.
+
+Review the values, merge the applicable keys into the existing stack in Portainer, and recreate the container for them to take effect. Terraform never creates, updates, or restarts the Transmission container.
+
 ### Advisory daemon settings suggestion
 
 `render_settings_suggestion = true` (the default) stages and installs `settings_suggestion_path` (default `./rendered/transmission-settings.suggested.json`). It is a wrapper, not a drop-in `settings.json`; `target_file` records `daemon_settings_file` for reference only. Example:
@@ -97,7 +134,7 @@ The advisory daemon settings suggestion is JSON, which does not permit comments;
   "target_file": "/opt/containers/transmission/data/settings.json",
   "instructions": "ADVISORY ONLY: Review these suggested Transmission daemon settings and apply them manually in Portainer. Merge only the suggested_settings keys; keep RPC authentication, credentials, paths, PUID/PGID, encryption, speed limits, and all unrelated settings unchanged. Terraform never reads or modifies target_file.",
   "suggested_settings": {
-    "cache-size-mb": 1024,
+    "cache-size-mb": 4096,
     "download-queue-size": 10,
     "peer-limit-global": 500,
     "peer-limit-per-torrent": 100,
@@ -107,13 +144,13 @@ The advisory daemon settings suggestion is JSON, which does not permit comments;
 }
 ```
 
-Review `suggested_settings` and merge only those keys into the Portainer-managed daemon configuration (ideally with Transmission stopped or using its config reload). The module validates the rendered JSON in preflight with `jq -e` and refuses to install it if `settings_suggestion_path` resolves to the same path as `daemon_settings_file`. `peer-port` and `rpc-port` reuse the existing module variables so the suggestion stays aligned with the nftables rules. Defaults are conservative changes relative to the current host file (`cache-size-mb` 512→1024, `peer-limit-global` 200→500, `peer-limit-per-torrent` 50→100, `download-queue-size` 7→10); all are configurable and no automatic merge or daemon restart occurs.
+Review `suggested_settings` and merge only those keys into the Portainer-managed daemon configuration (ideally with Transmission stopped or using its config reload). The module validates the rendered JSON in preflight with `jq -e` and refuses to install it if `settings_suggestion_path` resolves to the same path as `daemon_settings_file`. `peer-port` and `rpc-port` reuse the existing module variables so the suggestion stays aligned with the nftables rules. The default `cache-size-mb` of `4096` uses roughly 25% of a 16 GB host for Transmission's disk-I/O cache and helps reduce disk seeks and improve responsiveness on active torrents; a larger cache can hold more unwritten data if the daemon crashes, so tune it based on available RAM, storage, and other workloads. Queue and peer limits remain configurable (`download-queue-size` 10, `peer-limit-global` 500, `peer-limit-per-torrent` 100); no automatic merge or daemon restart occurs.
 
 ## Inputs
 
 | Name | Type | Required | Default | Description |
 |------|------|----------|---------|-------------|
-| `interface` | `string` | no | `enp3s0` | Host network interface to tune with ethtool and tc (1–15 safe characters). |
+| `interface` | `string` | no | `enp4s0` | Host network interface to tune with ethtool and tc (1–15 safe characters). |
 | `peer_port` | `number` | no | `51414` | BitTorrent peer port allowed inbound (TCP and UDP). |
 | `rpc_port` | `number` | no | `9091` | Transmission RPC port restricted to allowed source CIDRs. |
 | `manage_sysctl` | `bool` | no | `true` | Render and apply host sysctl tuning. |
@@ -144,10 +181,15 @@ Review `suggested_settings` and merge only those keys into the Portainer-managed
 | `suggested_nofile_hard` | `number` | no | `131072` | Recommended hard `nofile` ulimit in the suggestion. |
 | `suggested_log_max_size` | `string` | no | `10m` | Recommended Docker log rotation size in the suggestion. |
 | `suggested_log_max_file` | `number` | no | `3` | Recommended Docker log rotation file count in the suggestion. |
+| `suggested_mem_limit_mb` | `number` | no | `8192` | Recommended Compose `mem_limit` for Transmission in MB (integer 512–65536); caps container memory at half of a 16 GB host. |
+| `suggested_mem_reservation_mb` | `number` | no | `4096` | Recommended Compose `mem_reservation` soft memory guarantee in MB (integer 256–65536); keep less than or equal to `suggested_mem_limit_mb`. |
+| `suggested_cpu_shares` | `number` | no | `2048` | Recommended Compose `cpu_shares` relative CPU weight (integer 2–262144); Docker default is `1024`, so `2048` gives roughly twice the relative share without a hard cap. |
+| `suggested_blkio_weight` | `number` | no | `1000` | Recommended Compose `blkio_config.weight` relative block-I/O weight (integer 10–1000; default `500`). |
+| `suggested_oom_score_adj` | `number` | no | `-500` | Recommended Compose `oom_score_adj` OOM-killer adjustment (integer `-1000` to `1000`; lower makes Transmission less likely to be killed). |
 | `render_settings_suggestion` | `bool` | no | `true` | Render and install the advisory Transmission daemon settings suggestion JSON. |
 | `settings_suggestion_path` | `string` | no | `./rendered/transmission-settings.suggested.json` | Path of the advisory daemon settings suggestion JSON file. Relative paths resolve from the Terraform working directory. |
 | `daemon_settings_file` | `string` | no | `/opt/containers/transmission/data/settings.json` | Portainer-managed settings.json referenced in the suggestion; never read, modified, or output by Terraform. |
-| `suggested_cache_size_mb` | `number` | no | `1024` | Suggested Transmission `cache-size-mb` value (integer 64–65536). |
+| `suggested_cache_size_mb` | `number` | no | `4096` | Suggested Transmission `cache-size-mb` value (integer 64–65536); `4096` uses ~25% of a 16 GB host for disk-I/O batching. |
 | `suggested_peer_limit_global` | `number` | no | `500` | Suggested Transmission `peer-limit-global` value (integer 10–100000). |
 | `suggested_peer_limit_per_torrent` | `number` | no | `100` | Suggested Transmission `peer-limit-per-torrent` value (integer 5–5000). |
 | `suggested_download_queue_size` | `number` | no | `10` | Suggested Transmission `download-queue-size` value (integer 1–100). |
@@ -204,7 +246,7 @@ Persisted/checksummed artifacts are staged under `/var/lib/torrent-opt/rendered/
 - The daemon settings suggestion is advisory only and contains no authentication, RPC credential, encryption, path, or speed-limit keys; the operator must preserve RPC authentication and apply suggested values manually in Portainer. Preflight refuses to write if `settings_suggestion_path` resolves to `daemon_settings_file`.
 - RPC authentication is never disabled or altered; the nftables rules limit RPC access to `rpc_allowed_cidrs` (include the monitoring exporter/admin source address) and drop other RPC traffic.
 - Input variables use allow-list validation to prevent injection into generated files and host commands.
-- The advisory Compose suggestion does not enable `privileged` mode or host PID and changes only performance-relevant settings (network mode, ulimits, log rotation).
+- The advisory Compose suggestion does not enable `privileged` mode or host PID and changes only performance-relevant settings (network mode, memory ceiling/reservation, relative CPU and block-I/O weights, OOM-killer preference, ulimits, and log rotation). Relative weights are per-container defaults and do not reserve dedicated CPU or I/O bandwidth.
 - `vm.swappiness` and dirty-ratio values are global host settings and affect all workloads; review them if other services have strict latency or memory requirements.
 - On rollback the module never starts or stops `nftables.service`; it restores only the module-owned table and the unit enable state so a full `nft -f /etc/nftables.conf` cannot flush Docker rules while Docker runs.
 - Traffic shaping uses only standard in-tree tc qdiscs/classifiers (`prio`, `htb`, `tbf`, `u32`, `cls_flow`); there is no helper daemon, eBPF, or custom kernel module. New numeric inputs are validated as integers/ranges in Terraform and revalidated in shell preflight to prevent tc command injection. An existing shaping guard marker without module ownership metadata causes preflight to fail rather than overwrite it.

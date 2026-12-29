@@ -43,6 +43,6 @@ output "host_changes_applied" {
 }
 
 output "managed_files" {
-  description = "All persistent module-managed files (configuration, maintenance script, cron file, and systemd unit)."
+  description = "All persistent module-managed files (configuration, maintenance script, port scanner, SSH scan utility, SSH parser helper, cron file, and systemd unit)."
   value       = local.managed_files
 }

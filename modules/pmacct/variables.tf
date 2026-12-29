@@ -1,7 +1,7 @@
 variable "interface" {
   description = "Network interface monitored by pmacctd"
   type        = string
-  default     = "enp3s0"
+  default     = "enp4s0"
 
   validation {
     condition     = can(regex("^[A-Za-z0-9_.-]{1,15}$", var.interface))

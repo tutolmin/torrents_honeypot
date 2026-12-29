@@ -3,6 +3,14 @@ ${metadata_header}
 set -Eeuo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
+VERBOSE=false
+
+debug() {
+  if [ "$VERBOSE" = "true" ]; then
+    printf 'DEBUG: %s\n' "$*" >&2
+  fi
+}
+
 DB_PATH="${sqlite_db_path}"
 RETENTION_HOURS="${retention_hours}"
 RAW_INGEST_GRACE_SECONDS=120
@@ -20,19 +28,48 @@ die() {
 
 usage() {
   cat <<'EOF'
+pmacct peer maintenance utility: ingest pmacct raw rows, prune peers, count/report
+unique source IPs, and export windowed peer IP lists.
+
 Usage:
-  pmacct-peer-maintenance [maintain]
-  pmacct-peer-maintenance count --window <1h|1d|1w|N> [--json]
-  pmacct-peer-maintenance export --window <1h|1d|1w|N> --output <path>
+  pmacct-peer-maintenance [maintain] [-v|--verbose]
+  pmacct-peer-maintenance count --window <1h|1d|1w|N> [--json] [-v|--verbose]
+  pmacct-peer-maintenance export --window <1h|1d|1w|N> --output <path> [-v|--verbose]
+  pmacct-peer-maintenance -h|--help
+
+Options:
+  -v, --verbose   Emit extra diagnostic messages to stderr
+  -h, --help      Show this help and exit
 
 Commands:
-  maintain  Ingest closed pmacct raw rows, prune expired peers, print rolling counts
-  count     Print unique peer count for a rolling window (hours or h/d/w suffix)
-  export    Write unique peer IPs for a rolling window to a plain text file (one IP per line)
+  maintain        Ingest closed raw acct rows (older than 120s), prune peers older
+                  than retention_hours, and print rolling 1h/1d/1w counts (default)
+  count           Print unique peer count for a rolling window
+  export          Write unique peer IPs for a rolling window to a text file
+                  (one IP per line, atomic rename from a 0600 temp file)
+
+Parameters:
+  --window        Accepts 1h, 1d, 1w, or a positive integer number of hours (1..8760)
+  --json          With count, print JSON: {"window_hours":N,"unique_ips":N}
+  --output        Non-symlink, non-directory path with an existing writable parent;
+                  must not resolve to the SQLite database path
+  retention_hours Generated range 1..8760 (configured in Terraform)
+
+Examples:
+  sudo /usr/local/sbin/pmacct-peer-maintenance maintain -v
+  sudo /usr/local/sbin/pmacct-peer-maintenance count --window 1d --json
+  sudo /usr/local/sbin/pmacct-peer-maintenance export --window 1h --output /var/lib/pmacct/peers-1h.txt --verbose
+  sudo /usr/local/sbin/pmacct-peer-maintenance --help
+
+System journal:
+  Cron redirects stdout/stderr to /usr/bin/logger -t pmacct-peer-maintenance.
+  For manual verbose logging into the journal:
+  sudo /usr/local/sbin/pmacct-peer-maintenance count --window 1h -v 2>&1 | /usr/bin/logger -t pmacct-peer-maintenance
 EOF
 }
 
 validate_config() {
+  debug "validating config: sqlite_db_path=$DB_PATH retention_hours=$RETENTION_HOURS"
   case "$RETENTION_HOURS" in
     ''|*[!0-9]*) die "retention_hours must be a positive integer." ;;
   esac
@@ -46,6 +83,7 @@ require_sqlite() {
   [ -e "$DB_PATH" ] || die "SQLite database not found: $DB_PATH"
   [ -f "$DB_PATH" ] || die "SQLite database path is not a regular file: $DB_PATH"
   [ -r "$DB_PATH" ] || die "SQLite database is not readable: $DB_PATH"
+  debug "SQLite database validated: $DB_PATH"
 }
 
 sqlite_query() {
@@ -88,6 +126,14 @@ run_count() {
         json=true
         shift
         ;;
+      -v|--verbose)
+        VERBOSE=true
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
       *)
         err "unknown count argument: $arg"
         usage >&2
@@ -103,11 +149,13 @@ run_count() {
   hours=$(parse_window_hours "$window")
   now=$(date -u +%s)
   cutoff=$((now - hours * 3600))
+  debug "count: window=$window hours=$hours cutoff=$cutoff db=$DB_PATH"
   require_sqlite
   count=$(sqlite_query "SELECT COUNT(*) FROM peers WHERE last_seen >= $cutoff;")
   case "$count" in
     ''|*[!0-9]*) die "unexpected count result from SQLite: $count" ;;
   esac
+  debug "count: unique_ips=$count"
   if [ "$json" = "true" ]; then
     printf '{"window_hours":%d,"unique_ips":%d}\n' "$hours" "$count"
   else
@@ -124,6 +172,7 @@ cleanup_export_tmp() {
 validate_export_path() {
   local output="$1" dir base db_real dir_real output_real
   [ -n "$output" ] || die "--output requires a non-empty path."
+  debug "export: validating output path=$output"
   case "$output" in
     */) die "output path must be a file, not a directory: $output" ;;
   esac
@@ -143,6 +192,7 @@ validate_export_path() {
     output_real="$dir_real/$base"
   fi
   [ "$output_real" != "$db_real" ] || die "output path must not be the SQLite database path: $output"
+  debug "export: resolved output=$output_real db=$db_real"
 }
 
 run_export() {
@@ -168,6 +218,14 @@ run_export() {
         output="$${arg#*=}"
         shift
         ;;
+      -v|--verbose)
+        VERBOSE=true
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
       *)
         err "unknown export argument: $arg"
         usage >&2
@@ -180,11 +238,13 @@ run_export() {
   hours=$(parse_window_hours "$window")
   now=$(date -u +%s)
   cutoff=$((now - hours * 3600))
+  debug "export: window=$window hours=$hours cutoff=$cutoff output=$output"
   require_sqlite
   validate_export_path "$output"
   export_dir=$(dirname -- "$output")
 
   EXPORT_TMP_FILE=$(mktemp "$export_dir/.pmacct-export.XXXXXX") || die "failed to create temporary export file in $export_dir"
+  debug "export: writing temporary file=$EXPORT_TMP_FILE"
   trap cleanup_export_tmp EXIT
   chmod 0600 "$EXPORT_TMP_FILE" || die "failed to set permissions on temporary export file."
   sqlite_query "SELECT ip FROM peers WHERE last_seen >= $cutoff ORDER BY ip;" > "$EXPORT_TMP_FILE"
@@ -195,6 +255,7 @@ run_export() {
   mv -f -- "$EXPORT_TMP_FILE" "$output" || die "failed to move temporary export file into place: $output"
   EXPORT_TMP_FILE=""
   trap - EXIT
+  debug "export: wrote $count IP(s) to $output"
   printf 'export: window_hours=%s exported_ips=%s output=%s\n' "$hours" "$count" "$output"
 }
 
@@ -206,6 +267,7 @@ run_maintain() {
   now=$(date -u +%s)
   closed_before=$((now - RAW_INGEST_GRACE_SECONDS))
   retention_cutoff=$((now - RETENTION_HOURS * 3600))
+  debug "maintain: db=$DB_PATH now=$now closed_before=$closed_before retention_cutoff=$retention_cutoff"
 
   stats=$(sqlite3 -bail -cmd ".timeout $SQLITE_BUSY_TIMEOUT_MS" -separator '|' "$DB_PATH" <<SQL
 BEGIN IMMEDIATE;
@@ -245,11 +307,13 @@ SQL
     esac
   done <<< "$stats"
 
+  debug "maintain: raw_rows=$raw_rows raw_ips=$raw_ips peers_upserted=$peers_upserted raw_deleted=$raw_deleted peers_pruned=$peers_pruned"
   counts=$(sqlite_query "SELECT
     (SELECT COUNT(*) FROM peers WHERE last_seen >= $((now - 3600))),
     (SELECT COUNT(*) FROM peers WHERE last_seen >= $((now - 86400))),
     (SELECT COUNT(*) FROM peers WHERE last_seen >= $((now - 604800)));")
   IFS='|' read -r count_1h count_1d count_1w <<< "$counts"
+  debug "maintain: rolling unique counts 1h=$count_1h 1d=$count_1d 1w=$count_1w"
 
   printf 'maintain: raw_rows=%s raw_ips=%s peers_upserted=%s raw_deleted=%s peers_pruned=%s counts_1h=%s counts_1d=%s counts_1w=%s\n' \
     "$raw_rows" "$raw_ips" "$peers_upserted" "$raw_deleted" "$peers_pruned" \
@@ -257,32 +321,76 @@ SQL
 }
 
 main() {
-  local command="$${1:-maintain}"
+  local arg command=""
+  while [ $# -gt 0 ]; do
+    arg="$1"
+    case "$arg" in
+      -h|--help)
+        usage
+        return 0
+        ;;
+      -v|--verbose)
+        VERBOSE=true
+        shift
+        ;;
+      --)
+        shift
+        continue
+        ;;
+      -*)
+        err "unknown option: $arg"
+        usage >&2
+        return 2
+        ;;
+      *)
+        command="$arg"
+        shift
+        break
+        ;;
+    esac
+  done
+  command="$${command:-maintain}"
   validate_config
+  debug "starting command=$command verbose=$VERBOSE"
   case "$command" in
     maintain)
-      [ $# -le 1 ] || {
-        err "maintain takes no arguments"
-        usage >&2
-        exit 2
-      }
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          -h|--help)
+            usage
+            return 0
+            ;;
+          -v|--verbose)
+            VERBOSE=true
+            shift
+            ;;
+          -*)
+            err "unknown maintain option: $1"
+            usage >&2
+            return 2
+            ;;
+          *)
+            err "maintain takes no positional arguments: $1"
+            usage >&2
+            return 2
+            ;;
+        esac
+      done
       run_maintain
       ;;
     count)
-      shift
       run_count "$@"
       ;;
     export)
-      shift
       run_export "$@"
       ;;
-    -h|--help|help)
+    help)
       usage
       ;;
     *)
       err "unknown command: $command"
       usage >&2
-      exit 2
+      return 2
       ;;
   esac
 }

@@ -13,6 +13,12 @@ import xml.etree.ElementTree as ET
 
 SSH_PORT = 22
 BUSY_TIMEOUT_MS = 5000
+VERBOSE = False
+
+
+def debug(message):
+    if VERBOSE:
+        print("ssh-scan-parse: DEBUG: " + message, file=sys.stderr)
 
 
 def fail(message):
@@ -156,6 +162,11 @@ def open_database(path):
 
 def update_database(conn, targets, unavailable, candidates):
     try:
+        debug(
+            "SQLite transaction begin: targets={} unavailable={} candidates={}".format(
+                len(targets), len(unavailable), len(candidates)
+            )
+        )
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("DELETE FROM targets WHERE port = ?", (SSH_PORT,))
         if unavailable:
@@ -174,7 +185,9 @@ def update_database(conn, targets, unavailable, candidates):
                 [(ip, SSH_PORT, version) for ip, version in candidates],
             )
         conn.execute("COMMIT")
+        debug("SQLite transaction committed")
     except Exception:
+        debug("SQLite transaction failed; rolling back")
         try:
             conn.execute("ROLLBACK")
         except sqlite3.Error:
@@ -183,24 +196,66 @@ def update_database(conn, targets, unavailable, candidates):
 
 
 def main(argv=None):
+    global VERBOSE
     parser = argparse.ArgumentParser(
-        description="Parse pmacct SSH nmap XML and update SQLite targets/ports."
+        description=(
+            "Parse pmacct SSH nmap XML and update SQLite targets/ports tables.\n"
+            "Normally invoked by /usr/local/sbin/pmacct-ssh-scan; can also be run "
+            "manually for diagnostics."
+        ),
+        epilog=(
+            "Required parameters:\n"
+            "  --xml       Path to root-owned 0600 nmap XML output (e.g. /tmp/ips_22.xml)\n"
+            "  --targets   Path to root-owned 0600 target IP list (e.g. /tmp/ips_22.txt)\n"
+            "  --db        Path to the local SQLite database (e.g. /var/lib/pmacct/peers.db)\n"
+            "Optional parameters:\n"
+            "  -v, --verbose  Emit diagnostic messages to stderr\n"
+            "  -h, --help     Show this help and exit\n"
+            "\n"
+            "Examples:\n"
+            "  sudo /usr/local/sbin/pmacct-ssh-scan-parse \\\n"
+            "    --xml /tmp/ips_22.xml --targets /tmp/ips_22.txt --db /var/lib/pmacct/peers.db\n"
+            "  sudo /usr/local/sbin/pmacct-ssh-scan-parse \\\n"
+            "    --xml /tmp/ips_22.xml --targets /tmp/ips_22.txt --db /var/lib/pmacct/peers.db --verbose\n"
+            "\n"
+            "System journal:\n"
+            "  piped through /usr/bin/logger -t pmacct-peer-maintenance when captured manually:\n"
+            "  sudo /usr/local/sbin/pmacct-ssh-scan-parse --xml /tmp/ips_22.xml \\\n"
+            "    --targets /tmp/ips_22.txt --db /var/lib/pmacct/peers.db -v 2>&1 | \\\n"
+            "    /usr/bin/logger -t pmacct-peer-maintenance\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--xml", required=True, help="Path to nmap XML output")
     parser.add_argument("--targets", required=True, help="Path to target IP list")
     parser.add_argument("--db", required=True, help="Path to SQLite database")
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Emit extra diagnostic messages to stderr",
+    )
     args = parser.parse_args(argv)
+    VERBOSE = bool(args.verbose)
+    debug(
+        "starting parser verbose={} xml={} targets={} db={}".format(
+            VERBOSE, args.xml, args.targets, args.db
+        )
+    )
 
     try:
         ensure_regular_file(args.targets, "targets file", require_root_mode=True)
         targets = load_targets(args.targets)
+        debug("loaded {} target address(es)".format(len(targets)))
         if not targets:
+            debug("no targets; skipping XML parse and database update")
             print("scanned_targets=0 available=0 password_targets=0 unavailable_removed=0")
             return 0
 
         ensure_regular_file(args.xml, "nmap XML output", require_root_mode=True)
         target_set = set(targets)
         results = parse_xml(args.xml, target_set)
+        debug("parsed XML and matched {} of {} target(s)".format(len(results), len(targets)))
 
         available = set()
         unavailable = []
@@ -220,6 +275,12 @@ def main(argv=None):
             if "password" in info["methods"]:
                 candidates.append((ip, info["version"]))
 
+        debug(
+            "classified targets: available={} unavailable={} password_candidates={}".format(
+                len(available), len(unavailable), len(candidates)
+            )
+        )
+        debug("opening SQLite database {}".format(args.db))
         conn = open_database(args.db)
         try:
             table_rows = conn.execute(

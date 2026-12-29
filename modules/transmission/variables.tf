@@ -1,7 +1,7 @@
 variable "interface" {
   description = "Host network interface to tune with ethtool and tc"
   type        = string
-  default     = "enp3s0"
+  default     = "enp4s0"
 
   validation {
     condition     = can(regex("^[A-Za-z0-9_.-]{1,15}$", var.interface))
@@ -326,6 +326,61 @@ variable "suggested_log_max_file" {
   }
 }
 
+variable "suggested_mem_limit_mb" {
+  description = "Recommended Docker Compose mem_limit for the advisory Transmission service, in MB (rendered as <n>m); 8192 caps it at half of a 16 GB host"
+  type        = number
+  default     = 8192
+
+  validation {
+    condition     = var.suggested_mem_limit_mb >= 512 && var.suggested_mem_limit_mb <= 65536 && floor(var.suggested_mem_limit_mb) == var.suggested_mem_limit_mb
+    error_message = "suggested_mem_limit_mb must be an integer between 512 and 65536."
+  }
+}
+
+variable "suggested_mem_reservation_mb" {
+  description = "Recommended Docker Compose mem_reservation for the advisory Transmission service, in MB (soft memory guarantee under host pressure; keep <= suggested_mem_limit_mb)"
+  type        = number
+  default     = 4096
+
+  validation {
+    condition     = var.suggested_mem_reservation_mb >= 256 && var.suggested_mem_reservation_mb <= 65536 && floor(var.suggested_mem_reservation_mb) == var.suggested_mem_reservation_mb
+    error_message = "suggested_mem_reservation_mb must be an integer between 256 and 65536."
+  }
+}
+
+variable "suggested_cpu_shares" {
+  description = "Recommended Docker Compose cpu_shares relative CPU weight for Transmission; Docker default is 1024, so 2048 gives it roughly twice the relative share of default-weight containers without a hard cap"
+  type        = number
+  default     = 2048
+
+  validation {
+    condition     = var.suggested_cpu_shares >= 2 && var.suggested_cpu_shares <= 262144 && floor(var.suggested_cpu_shares) == var.suggested_cpu_shares
+    error_message = "suggested_cpu_shares must be an integer between 2 and 262144."
+  }
+}
+
+variable "suggested_blkio_weight" {
+  description = "Recommended Docker Compose blkio_config.weight for relative block-I/O priority; Compose default is 500, range 10-1000"
+  type        = number
+  default     = 1000
+
+  validation {
+    condition     = var.suggested_blkio_weight >= 10 && var.suggested_blkio_weight <= 1000 && floor(var.suggested_blkio_weight) == var.suggested_blkio_weight
+    error_message = "suggested_blkio_weight must be an integer between 10 and 1000."
+  }
+}
+
+variable "suggested_oom_score_adj" {
+  description = "Recommended Docker Compose oom_score_adj for Transmission; lower values make it less likely to be OOM-killed under host memory pressure (-1000 to 1000)"
+  type        = number
+  default     = -500
+
+  validation {
+    condition     = var.suggested_oom_score_adj >= -1000 && var.suggested_oom_score_adj <= 1000 && floor(var.suggested_oom_score_adj) == var.suggested_oom_score_adj
+    error_message = "suggested_oom_score_adj must be an integer between -1000 and 1000."
+  }
+}
+
 variable "render_settings_suggestion" {
   description = "Render and install the advisory Transmission daemon settings suggestion JSON file"
   type        = bool
@@ -355,9 +410,9 @@ variable "daemon_settings_file" {
 }
 
 variable "suggested_cache_size_mb" {
-  description = "Suggested Transmission cache-size-mb value in the advisory daemon settings suggestion"
+  description = "Suggested Transmission cache-size-mb value in the advisory daemon settings suggestion; 4096 MiB uses ~25% of a 16 GB host for disk-I/O batching (larger caches can hold more unwritten data if the daemon crashes; tune to storage and RAM constraints)"
   type        = number
-  default     = 1024
+  default     = 4096
 
   validation {
     condition     = var.suggested_cache_size_mb >= 64 && var.suggested_cache_size_mb <= 65536 && floor(var.suggested_cache_size_mb) == var.suggested_cache_size_mb

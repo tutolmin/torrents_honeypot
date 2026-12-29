@@ -69,4 +69,16 @@
 - [x] T7.6: Test host-apply preflight ownership collision failure, apply/idempotent re-apply with temp paths, rollback on injected verification failure, and destroy cleanup preserving SQLite data
 - [x] T7.7: Verify `managed_files`/outputs/state JSON behavior and confirm no changes to `/opt/containers/transmission/data/settings.json` or existing transmission traffic-shaping configuration
 - [x] T7.8: When host prerequisites (`pmacctd` SQLite support, `sqlite3`, cron, systemd) are available, validate live preflight/apply, `systemctl is-active/is-enabled pmacctd`, schema/service/cron checks, `maintenance count --window 1h`, and idempotent re-apply; document any prerequisite blocker clearly
-- [ ] T7.9: Update `.infrakit_tracks/tracks/pmacct-20261223-181225/tasks.md` checkboxes, append verification results, update `.infrakit_tracks/tracks.md` track status to `✅ done`, and confirm README acceptance
+- [x] T7.9: Update `.infrakit_tracks/tracks/pmacct-20261223-181225/tasks.md` checkboxes, append verification results, update `.infrakit_tracks/tracks.md` track status to `✅ done`, and confirm README acceptance
+
+## Verification Results
+
+- Final completion gate (2026-12-26):
+  - `terraform fmt -check -recursive` — passed.
+  - Isolated `terraform validate` — `Success! The configuration is valid.`
+- Live host verification:
+  - `/var/lib/pmacct/state.json` records `host_changes_applied: true` and `pmacctd_service_enabled: true`; `pmacctd` is `active` and `enabled`.
+  - Managed scanner/parser/cron/unit files are installed with expected ownership and modes.
+  - Prior validation covered rendered shell/Python/cron syntax, SQLite schema and transactional maintenance behavior, host-apply preflight/apply/rollback/destroy, scanner lock/rotation/parser/timeout behavior, and SSH scanner lock/extraction/XML/SQLite behavior.
+  - Manual SSH scan utility remains manual-only; cron contains no SSH scan entry.
+- README acceptance: `modules/pmacct/README.md` documents purpose, architecture, inputs/outputs, managed paths, maintenance CLI, port scanner, manual SSH scan utility with nmap timeouts, requirements, security, and validation commands.

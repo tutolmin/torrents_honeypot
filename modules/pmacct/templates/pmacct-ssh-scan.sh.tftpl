@@ -21,6 +21,7 @@ SCRIPT_TIMEOUT="60s"
 LOCK_HELD=false
 TMP_FILE=""
 TARGET_COUNT=0
+VERBOSE=false
 
 err() {
   printf 'ssh-scan: ERROR: %s\n' "$*" >&2
@@ -30,18 +31,67 @@ log() {
   printf 'ssh-scan: %s\n' "$*"
 }
 
+debug() {
+  if [ "$VERBOSE" = "true" ]; then
+    printf 'ssh-scan: DEBUG: %s\n' "$*" >&2
+  fi
+}
+
 die() {
   err "$*"
   exit 1
+}
+
+usage() {
+  cat <<'EOF'
+pmacct manual SSH scan utility: lock-protected extraction of port-22 hosts from
+SQLite ports, nmap NSE ssh-auth-methods scan, XML parsing, and transactional
+targets/ports database update.
+
+Usage:
+  sudo /usr/local/sbin/pmacct-ssh-scan [-v|--verbose]
+  pmacct-ssh-scan -h|--help
+
+Options:
+  -v, --verbose   Emit extra diagnostic messages to stderr (captured by logger/journal)
+  -h, --help      Show this help and exit
+
+Parameters:
+  No positional arguments are accepted. Paths, timeouts, and SQLite schema are
+  configured in Terraform and embedded when the script is generated.
+
+Behavior:
+  - Requires root and sqlite3/nmap/python3/core utilities; manual invocation only
+    (not scheduled by cron).
+  - Acquires /tmp/pmacct-ssh-scan.lock atomically; exits 3 if another scan is active.
+  - Extracts unique IPs from ports WHERE port = 22 into /tmp/ips_22.txt; skips nmap
+    and exits 0 when there are no targets.
+  - Runs nmap -p22 -sV --script ssh-auth-methods (host timeout 120s, script timeout
+    60s) into /tmp/ips_22.xml, then invokes pmacct-ssh-scan-parse.
+  - Parser updates targets for currently password-capable SSH hosts and removes
+    unavailable hosts from ports/targets; logs counts only, never IP lists or XML.
+
+Examples:
+  sudo /usr/local/sbin/pmacct-ssh-scan
+  sudo /usr/local/sbin/pmacct-ssh-scan -v
+  sudo /usr/local/sbin/pmacct-ssh-scan --verbose 2>&1 | /usr/bin/logger -t pmacct-peer-maintenance
+  /usr/local/sbin/pmacct-ssh-scan --help
+
+System journal:
+  Manual verbose runs can be captured with logger as shown above; the utility does
+  not log IP addresses or nmap XML content.
+EOF
 }
 
 cleanup() {
   local rc=$?
   trap - EXIT HUP INT TERM
   if [ -n "$TMP_FILE" ]; then
+    debug "removing temporary file $TMP_FILE"
     rm -f -- "$TMP_FILE" 2>/dev/null || true
   fi
   if [ "$LOCK_HELD" = "true" ] && [ -f "$LOCK_FILE" ] && [ ! -L "$LOCK_FILE" ]; then
+    debug "releasing lock $LOCK_FILE"
     rm -f -- "$LOCK_FILE" 2>/dev/null || true
   fi
   exit "$rc"
@@ -84,6 +134,7 @@ acquire_lock() {
         err "another pmacct-ssh-scan process is active (pid $existing_pid)."
         exit 3
       fi
+      debug "removing stale lock $LOCK_FILE (pid $${existing_pid:-unknown})"
       rm -f -- "$LOCK_FILE" || die "failed to remove stale lock file: $LOCK_FILE"
       attempt=$((attempt + 1))
       continue
@@ -92,6 +143,7 @@ acquire_lock() {
       LOCK_HELD=true
       chown root:root "$LOCK_FILE" || die "failed to set owner on lock file: $LOCK_FILE"
       chmod 0600 "$LOCK_FILE" || die "failed to set permissions on lock file: $LOCK_FILE"
+      debug "acquired lock $LOCK_FILE (pid $$)"
       return 0
     fi
     sleep 0.1
@@ -118,11 +170,13 @@ require_sqlite() {
   [ -w "$DB_PATH" ] || die "SQLite database is not writable: $DB_PATH"
   sqlite3 -bail -cmd ".timeout $SQLITE_BUSY_TIMEOUT_MS" "$DB_PATH" "SELECT 1 FROM ports LIMIT 1;" >/dev/null 2>&1 || die "SQLite ports table is not available in $DB_PATH."
   sqlite3 -bail -cmd ".timeout $SQLITE_BUSY_TIMEOUT_MS" "$DB_PATH" "SELECT 1 FROM targets LIMIT 1;" >/dev/null 2>&1 || die "SQLite targets table is not available in $DB_PATH."
+  debug "SQLite database validated: $DB_PATH"
 }
 
 prepare_targets_file() {
   local raw_tmp line count
   validate_regular_path "$IPS_FILE" "targets file"
+  debug "preparing target list from $DB_PATH"
   raw_tmp=$(mktemp /tmp/.pmacct-ssh-scan.XXXXXX) || die "failed to create temporary targets file."
   TMP_FILE="$raw_tmp"
   chown root:root "$raw_tmp" || die "failed to set owner on temporary targets file."
@@ -149,6 +203,7 @@ prepare_targets_file() {
   TMP_FILE=""
   chown root:root "$IPS_FILE" || die "failed to set owner on targets file: $IPS_FILE"
   chmod 0600 "$IPS_FILE" || die "failed to set permissions on targets file: $IPS_FILE"
+  debug "wrote $TARGET_COUNT target address(es) to $IPS_FILE"
 }
 
 prepare_xml_output() {
@@ -162,6 +217,7 @@ prepare_xml_output() {
 }
 
 run_scan() {
+  debug "starting nmap SSH scan: targets=$TARGET_COUNT host_timeout=$HOST_TIMEOUT script_timeout=$SCRIPT_TIMEOUT"
   prepare_xml_output
   if ! nmap -p22 -sV --script ssh-auth-methods --script-args="ssh.user=andrei" --host-timeout "$HOST_TIMEOUT" --script-timeout "$SCRIPT_TIMEOUT" -iL /tmp/ips_22.txt -oX /tmp/ips_22.xml >/dev/null 2>&1; then
     die "nmap SSH scan failed."
@@ -170,20 +226,45 @@ run_scan() {
   [ -e "$XML_FILE" ] || die "nmap did not create XML output file: $XML_FILE"
   chown root:root "$XML_FILE" || die "failed to set owner on nmap XML output: $XML_FILE"
   chmod 0600 "$XML_FILE" || die "failed to set permissions on nmap XML output: $XML_FILE"
+  debug "nmap SSH scan completed; XML output=$XML_FILE"
 }
 
 run_parser() {
   local summary
-  if ! summary=$(python3 "$PARSER_PATH" --xml "$XML_FILE" --targets "$IPS_FILE" --db "$DB_PATH" 2>&1); then
+  local parser_args=(--xml "$XML_FILE" --targets "$IPS_FILE" --db "$DB_PATH")
+  if [ "$VERBOSE" = "true" ]; then
+    parser_args+=(--verbose)
+  fi
+  debug "running SSH scan parser=$PARSER_PATH xml=$XML_FILE targets=$IPS_FILE db=$DB_PATH verbose=$VERBOSE"
+  if ! summary=$(python3 "$PARSER_PATH" "$${parser_args[@]}" 2>&1); then
     printf '%s\n' "$summary" >&2 || true
     die "SSH scan parser failed; database was not modified."
   fi
   if [ -n "$summary" ]; then
+    debug "parser completed: $summary"
     log "$summary"
   fi
 }
 
 main() {
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      -h|--help)
+        usage
+        return 0
+        ;;
+      -v|--verbose)
+        VERBOSE=true
+        ;;
+      *)
+        err "unknown argument: $arg"
+        usage >&2
+        return 2
+        ;;
+    esac
+  done
+  debug "starting SSH scan verbose=$VERBOSE"
   if [ "$(id -u)" -ne 0 ]; then
     die "pmacct-ssh-scan must run as root."
   fi
@@ -207,11 +288,13 @@ main() {
   [ -f "$PARSER_PATH" ] || die "SSH scan parser is missing: $PARSER_PATH"
   [ -r "$PARSER_PATH" ] || die "SSH scan parser is not readable: $PARSER_PATH"
 
+  debug "prerequisites verified; lock=$LOCK_FILE db=$DB_PATH"
   acquire_lock
   require_sqlite
   prepare_targets_file
 
   if [ "$TARGET_COUNT" -eq 0 ]; then
+    debug "no port-22 targets; skipping nmap scan and database update"
     log "scanned_targets=0 available=0 password_targets=0 unavailable_removed=0 skipped=1"
     return 0
   fi

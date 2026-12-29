@@ -5,7 +5,7 @@ Operator commands for inspecting the static tc egress shaper on the host. These 
 Defaults assumed below (adjust if your module inputs differ):
 
 ```bash
-IFACE=enp3s0
+IFACE=enp4s0
 PEER_PORT=51414
 BUCKET_COUNT=1024
 export IFACE PEER_PORT BUCKET_COUNT

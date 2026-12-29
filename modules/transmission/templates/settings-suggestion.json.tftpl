@@ -1,8 +1,8 @@
 {
   "metadata": {
-    "managed-by": "terraform",
-    "environment": "prod",
-    "project": "torrent-performance-optimization"
+    "managed-by": "${required_metadata["managed-by"]}",
+    "environment": "${required_metadata["environment"]}",
+    "project": "${required_metadata["project"]}"
   },
   "advisory_only": true,
   "target_file": "${daemon_settings_file}",

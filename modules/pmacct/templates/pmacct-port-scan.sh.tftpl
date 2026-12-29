@@ -13,6 +13,8 @@ ${metadata_header}
 set -Eeuo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
+VERBOSE=false
+
 DB_PATH="${sqlite_db_path}"
 SCAN_PORTS="${scan_ports}"
 LOCK_FILE="/tmp/pmacct-port-scan.lock"
@@ -32,18 +34,65 @@ log() {
   printf 'port-scan: %s\n' "$*"
 }
 
+debug() {
+  if [ "$VERBOSE" = "true" ]; then
+    printf 'port-scan: DEBUG: %s\n' "$*" >&2
+  fi
+}
+
 die() {
   err "$*"
   exit 1
+}
+
+usage() {
+  cat <<'EOF'
+pmacct port scanner: lock-protected rotation, nmap scan of fresh peer IPs, and
+SQLite ports-table upsert.
+
+Usage:
+  sudo /usr/local/sbin/pmacct-port-scan [-v|--verbose]
+  pmacct-port-scan -h|--help
+
+Options:
+  -v, --verbose   Emit extra diagnostic messages to stderr (captured by cron logger/journal)
+  -h, --help      Show this help and exit
+
+Parameters:
+  No positional arguments are accepted. The nmap -p port specification (scan_ports)
+  is configured in Terraform and embedded when the script is generated.
+
+Behavior:
+  - Requires root and sqlite3/nmap/sudo/core utilities.
+  - Acquires /tmp/pmacct-port-scan.lock atomically; exits 3 if another scan is active.
+  - Copies /tmp/ips_pending.txt to /tmp/ips_checked.txt (exclusion list), then
+    copies /tmp/ips.txt to /tmp/ips_pending.txt and scans unexcluded pending IPs.
+  - Upserts open TCP ports into the SQLite ports(ip, port, checked_at) table in one
+    BEGIN IMMEDIATE transaction; logs counts only, never IP lists.
+  - Empty candidate lists skip nmap and exit 0.
+
+Examples:
+  sudo /usr/local/sbin/pmacct-port-scan
+  sudo /usr/local/sbin/pmacct-port-scan -v
+  sudo /usr/local/sbin/pmacct-port-scan --verbose
+  sudo /usr/local/sbin/pmacct-port-scan --verbose 2>&1 | /usr/bin/logger -t pmacct-peer-maintenance
+  /usr/local/sbin/pmacct-port-scan --help
+
+System journal:
+  Cron runs this script with stdout/stderr piped to logger -t pmacct-peer-maintenance.
+  Pass -v/--verbose when invoking manually and capture stderr via logger as shown above.
+EOF
 }
 
 cleanup() {
   local rc=$?
   trap - EXIT HUP INT TERM
   if [ -n "$TMP_FILE" ]; then
+    debug "removing temporary file $TMP_FILE"
     rm -f -- "$TMP_FILE" 2>/dev/null || true
   fi
   if [ "$LOCK_HELD" = "true" ] && [ -f "$LOCK_FILE" ] && [ ! -L "$LOCK_FILE" ]; then
+    debug "releasing lock $LOCK_FILE"
     rm -f -- "$LOCK_FILE" 2>/dev/null || true
   fi
   exit "$rc"
@@ -86,6 +135,7 @@ acquire_lock() {
         err "another pmacct-port-scan process is active (pid $existing_pid)."
         exit 3
       fi
+      debug "removing stale lock $LOCK_FILE (pid $${existing_pid:-unknown})"
       rm -f -- "$LOCK_FILE" || die "failed to remove stale lock file: $LOCK_FILE"
       attempt=$((attempt + 1))
       continue
@@ -94,6 +144,7 @@ acquire_lock() {
       LOCK_HELD=true
       chown root:root "$LOCK_FILE" || die "failed to set owner on lock file: $LOCK_FILE"
       chmod 0600 "$LOCK_FILE" || die "failed to set permissions on lock file: $LOCK_FILE"
+      debug "acquired lock $LOCK_FILE (pid $$)"
       return 0
     fi
     sleep 0.1
@@ -104,11 +155,13 @@ acquire_lock() {
 
 rotate_file() {
   local src="$1" dest="$2" require_src="$3" label="$4"
+  debug "rotating $label: $src -> $dest (require_src=$require_src)"
   validate_regular_path "$dest" "$label destination"
   if [ ! -e "$src" ] && [ ! -L "$src" ]; then
     if [ "$require_src" = "true" ]; then
       die "$label source is missing: $src"
     fi
+    debug "$label source missing; creating empty $dest"
     TMP_FILE=$(mktemp /tmp/.pmacct-port-scan.XXXXXX) || die "failed to create temporary file for $label"
     chown root:root "$TMP_FILE" || die "failed to set owner on temporary $label file"
     chmod 0600 "$TMP_FILE" || die "failed to set permissions on temporary $label file"
@@ -118,10 +171,12 @@ rotate_file() {
     chown root:root "$TMP_FILE" || die "failed to set owner on temporary $label file"
     chmod 0600 "$TMP_FILE" || die "failed to set permissions on temporary $label file"
     cat -- "$src" > "$TMP_FILE" || die "failed to copy $src"
+    debug "copied $label source into temporary file $TMP_FILE"
   fi
   validate_regular_path "$dest" "$label destination"
   mv -fT -- "$TMP_FILE" "$dest" || die "failed to move temporary file into $dest"
   TMP_FILE=""
+  debug "rotated $label to $dest"
 }
 
 count_candidates() {
@@ -152,6 +207,7 @@ prepare_nmap_output() {
 }
 
 run_scan() {
+  debug "starting nmap scan with configured scan_ports=$SCAN_PORTS"
   prepare_nmap_output
   if ! sudo nmap -Pn -p "$SCAN_PORTS" -d -n -iL /tmp/ips_pending.txt --excludefile /tmp/ips_checked.txt -T4 -oG /tmp/nmap.out >/dev/null 2>&1; then
     die "nmap scan failed."
@@ -160,6 +216,7 @@ run_scan() {
   [ -e "$NMAP_OUT" ] || die "nmap did not create output file: $NMAP_OUT"
   chown root:root "$NMAP_OUT" || die "failed to set owner on nmap output: $NMAP_OUT"
   chmod 0600 "$NMAP_OUT" || die "failed to set permissions on nmap output: $NMAP_OUT"
+  debug "nmap scan completed; output=$NMAP_OUT"
 }
 
 parse_nmap_output() {
@@ -207,6 +264,7 @@ require_sqlite() {
   [ -f "$DB_PATH" ] || die "SQLite database path is not a regular file: $DB_PATH"
   [ -r "$DB_PATH" ] || die "SQLite database is not readable: $DB_PATH"
   sqlite3 -bail -cmd ".timeout $SQLITE_BUSY_TIMEOUT_MS" "$DB_PATH" "SELECT 1 FROM ports LIMIT 1;" >/dev/null 2>&1 || die "SQLite ports table is not available in $DB_PATH."
+  debug "SQLite database validated: $DB_PATH"
 }
 
 persist_results() {
@@ -218,6 +276,7 @@ persist_results() {
   chown root:root "$TMP_FILE" || die "failed to set owner on temporary SQL file."
   chmod 0600 "$TMP_FILE" || die "failed to set permissions on temporary SQL file."
   open_ports=0
+  debug "building SQLite transaction for scanned_hosts=$scanned_hosts at $now"
   {
     printf 'BEGIN IMMEDIATE;\n'
     while IFS='|' read -r ip port; do
@@ -234,14 +293,33 @@ persist_results() {
     done < <(parse_nmap_output)
     printf 'COMMIT;\n'
   } > "$TMP_FILE" || die "failed to build SQLite upsert statements."
+  debug "committing SQLite upsert transaction in $DB_PATH (open_ports=$open_ports)"
   sqlite3 -bail -cmd ".timeout $SQLITE_BUSY_TIMEOUT_MS" "$DB_PATH" < "$TMP_FILE" >/dev/null 2>&1 || die "failed to upsert scanned ports into $DB_PATH."
   rm -f -- "$TMP_FILE" || true
   TMP_FILE=""
+  debug "SQLite upsert transaction committed"
   log "scanned_hosts=$scanned_hosts open_ports=$open_ports upserted=$open_ports"
 }
 
 main() {
-  local candidate_count
+  local candidate_count arg
+  for arg in "$@"; do
+    case "$arg" in
+      -h|--help)
+        usage
+        return 0
+        ;;
+      -v|--verbose)
+        VERBOSE=true
+        ;;
+      *)
+        err "unknown argument: $arg"
+        usage >&2
+        return 2
+        ;;
+    esac
+  done
+  debug "starting port scan verbose=$VERBOSE"
   if [ "$(id -u)" -ne 0 ]; then
     die "pmacct-port-scan must run as root."
   fi
@@ -260,6 +338,7 @@ main() {
   require_cmd date
   require_cmd cat
 
+  debug "required commands available; lock=$LOCK_FILE db=$DB_PATH scan_ports=$SCAN_PORTS"
   acquire_lock
   rotate_file "$PENDING_FILE" "$CHECKED_FILE" false "pending-to-checked rotation"
   rotate_file "$IPS_FILE" "$PENDING_FILE" true "ips-to-pending rotation"
@@ -268,6 +347,7 @@ main() {
   case "$candidate_count" in
     ''|*[!0-9]*) die "unexpected candidate count: $candidate_count" ;;
   esac
+  debug "candidate_count=$candidate_count"
   if [ "$candidate_count" -eq 0 ]; then
     log "scanned_hosts=0 open_ports=0 upserted=0 skipped=1"
     return 0

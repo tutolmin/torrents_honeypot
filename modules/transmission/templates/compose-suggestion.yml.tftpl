@@ -9,6 +9,17 @@ services:
     # When using host networking, remove published ports entries for the peer and
     # RPC ports from the Portainer stack; the service binds directly on the host.
     network_mode: ${network_mode}
+    # Resource guidance for a 16 GB host where Transmission is the primary service:
+    # mem_limit is a hard ceiling, mem_reservation is a soft guarantee under pressure.
+    mem_limit: ${mem_limit_mb}m
+    mem_reservation: ${mem_reservation_mb}m
+    # Relative CPU priority (Docker default 1024; higher means more share, no hard cap).
+    cpu_shares: ${cpu_shares}
+    # Relative block-I/O priority (Compose default 500, range 10-1000; scheduler-dependent).
+    blkio_config:
+      weight: ${blkio_weight}
+    # Lower OOM score makes Transmission less likely to be killed under memory pressure.
+    oom_score_adj: ${oom_score_adj}
     ulimits:
       nofile:
         soft: ${nofile_soft}

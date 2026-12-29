@@ -1,7 +1,8 @@
 ${metadata_header}
 [Unit]
 Description=Apply Transmission host network tuning (${interface})
-After=network-pre.target sys-subsystem-net-devices-${interface}.device
+Wants=network-online.target
+After=network-pre.target network-online.target sys-subsystem-net-devices-${interface}.device
 BindsTo=sys-subsystem-net-devices-${interface}.device
 
 [Service]

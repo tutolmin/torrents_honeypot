@@ -123,12 +123,17 @@ resource "local_file" "compose_suggestion" {
 
   filename = "${local.staging_dir}/transmission-compose.suggested.yml"
   content = templatefile("${path.module}/templates/compose-suggestion.yml.tftpl", {
-    metadata_header = local.metadata_header
-    network_mode    = var.suggested_network_mode
-    nofile_soft     = var.suggested_nofile_soft
-    nofile_hard     = var.suggested_nofile_hard
-    log_max_size    = var.suggested_log_max_size
-    log_max_file    = var.suggested_log_max_file
+    metadata_header    = local.metadata_header
+    network_mode       = var.suggested_network_mode
+    mem_limit_mb       = var.suggested_mem_limit_mb
+    mem_reservation_mb = var.suggested_mem_reservation_mb
+    cpu_shares         = var.suggested_cpu_shares
+    blkio_weight       = var.suggested_blkio_weight
+    oom_score_adj      = var.suggested_oom_score_adj
+    nofile_soft        = var.suggested_nofile_soft
+    nofile_hard        = var.suggested_nofile_hard
+    log_max_size       = var.suggested_log_max_size
+    log_max_file       = var.suggested_log_max_file
   })
   file_permission      = "0644"
   directory_permission = "0755"
@@ -140,6 +145,7 @@ resource "local_file" "settings_suggestion" {
   filename = "${local.staging_dir}/transmission-settings.suggested.json"
   content = templatefile("${path.module}/templates/settings-suggestion.json.tftpl", {
     daemon_settings_file             = var.daemon_settings_file
+    required_metadata                = local.required_metadata
     suggested_cache_size_mb          = var.suggested_cache_size_mb
     suggested_download_queue_size    = var.suggested_download_queue_size
     suggested_peer_limit_global      = var.suggested_peer_limit_global
@@ -224,6 +230,11 @@ locals {
     suggested_nofile_hard               = tostring(var.suggested_nofile_hard)
     suggested_log_max_size              = var.suggested_log_max_size
     suggested_log_max_file              = tostring(var.suggested_log_max_file)
+    suggested_mem_limit_mb              = tostring(var.suggested_mem_limit_mb)
+    suggested_mem_reservation_mb        = tostring(var.suggested_mem_reservation_mb)
+    suggested_cpu_shares                = tostring(var.suggested_cpu_shares)
+    suggested_blkio_weight              = tostring(var.suggested_blkio_weight)
+    suggested_oom_score_adj             = tostring(var.suggested_oom_score_adj)
     render_settings_suggestion          = tostring(var.render_settings_suggestion)
     settings_suggestion_path            = var.settings_suggestion_path
     settings_suggestion_target          = local.settings_suggestion_target
