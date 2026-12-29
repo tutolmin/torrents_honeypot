@@ -16,6 +16,7 @@ MAINTENANCE_SCRIPT_PATH="${maintenance_script_path}"
 PORT_SCAN_SCRIPT_PATH="${port_scan_script_path}"
 SSH_SCAN_SCRIPT_PATH="${ssh_scan_script_path}"
 SSH_SCAN_PARSER_PATH="${ssh_scan_parser_path}"
+TARGETS_SELECT_SCRIPT_PATH="${targets_select_script_path}"
 IPS_EXPORT_PATH="${ips_export_path}"
 CRON_FILE_PATH="${cron_file_path}"
 PMACCTD_UNIT_PATH="${pmacctd_unit_path}"
@@ -28,6 +29,7 @@ STAGED_MAINTENANCE="$STAGING_DIR/pmacct-peer-maintenance"
 STAGED_PORT_SCAN="$STAGING_DIR/pmacct-port-scan"
 STAGED_SSH_SCAN="$STAGING_DIR/pmacct-ssh-scan"
 STAGED_SSH_SCAN_PARSER="$STAGING_DIR/pmacct-ssh-scan-parse"
+STAGED_TARGETS_SELECT="$STAGING_DIR/pmacct-targets-select"
 STAGED_UNIT="$STAGING_DIR/pmacctd.service"
 STAGED_CRON="$STAGING_DIR/pmacct-peer-maintenance.cron"
 SNAPSHOT_DIR="/var/lib/pmacct/snapshot"
@@ -209,6 +211,8 @@ preflight_host() {
   require_cmd awk
   require_cmd head
   require_cmd tr
+  require_cmd readlink
+  require_cmd wc
 
   check_pmacctd_sqlite_capability || die "pmacctd does not report SQLite output support; install/build pmacct with the sqlite3 plugin."
 
@@ -229,6 +233,7 @@ preflight_host() {
   [ -f "$STAGED_PORT_SCAN" ] || die "staged port scan script is missing: $STAGED_PORT_SCAN"
   [ -f "$STAGED_SSH_SCAN" ] || die "staged SSH scan script is missing: $STAGED_SSH_SCAN"
   [ -f "$STAGED_SSH_SCAN_PARSER" ] || die "staged SSH scan parser is missing: $STAGED_SSH_SCAN_PARSER"
+  [ -f "$STAGED_TARGETS_SELECT" ] || die "staged targets select script is missing: $STAGED_TARGETS_SELECT"
   [ -f "$STAGED_UNIT" ] || die "staged pmacctd unit is missing: $STAGED_UNIT"
   [ -f "$STAGED_CRON" ] || die "staged cron file is missing: $STAGED_CRON"
 
@@ -237,6 +242,7 @@ preflight_host() {
   check_final_path "$PORT_SCAN_SCRIPT_PATH" "port scan script"
   check_final_path "$SSH_SCAN_SCRIPT_PATH" "SSH scan script"
   check_final_path "$SSH_SCAN_PARSER_PATH" "SSH scan parser"
+  check_final_path "$TARGETS_SELECT_SCRIPT_PATH" "targets select script"
   check_final_path "$CRON_FILE_PATH" "cron file"
   check_final_path "$PMACCTD_UNIT_PATH" "systemd unit"
 
@@ -286,6 +292,7 @@ snapshot_setup() {
   snapshot_file port_scan "$PORT_SCAN_SCRIPT_PATH"
   snapshot_file ssh_scan "$SSH_SCAN_SCRIPT_PATH"
   snapshot_file ssh_scan_parser "$SSH_SCAN_PARSER_PATH"
+  snapshot_file targets_select "$TARGETS_SELECT_SCRIPT_PATH"
   snapshot_file cron "$CRON_FILE_PATH"
   snapshot_file unit "$PMACCTD_UNIT_PATH"
   snapshot_file state "$STATE_FILE"
@@ -332,6 +339,7 @@ rollback_apply() {
   restore_snapshot_file port_scan "$PORT_SCAN_SCRIPT_PATH" || true
   restore_snapshot_file ssh_scan "$SSH_SCAN_SCRIPT_PATH" || true
   restore_snapshot_file ssh_scan_parser "$SSH_SCAN_PARSER_PATH" || true
+  restore_snapshot_file targets_select "$TARGETS_SELECT_SCRIPT_PATH" || true
   restore_snapshot_file cron "$CRON_FILE_PATH" || true
   restore_snapshot_file unit "$PMACCTD_UNIT_PATH" || true
   restore_snapshot_file state "$STATE_FILE" || true
@@ -426,6 +434,10 @@ verify_apply() {
     err "installed SSH scan parser is missing or not module-owned: $SSH_SCAN_PARSER_PATH"
     return 1
   }
+  file_is_module_owned "$TARGETS_SELECT_SCRIPT_PATH" || {
+    err "installed targets select script is missing or not module-owned: $TARGETS_SELECT_SCRIPT_PATH"
+    return 1
+  }
   file_is_module_owned "$CRON_FILE_PATH" || {
     err "installed cron file is missing or not module-owned: $CRON_FILE_PATH"
     return 1
@@ -450,8 +462,16 @@ verify_apply() {
     err "SSH scan parser is not executable: $SSH_SCAN_PARSER_PATH"
     return 1
   }
+  [ -x "$TARGETS_SELECT_SCRIPT_PATH" ] || {
+    err "targets select script is not executable: $TARGETS_SELECT_SCRIPT_PATH"
+    return 1
+  }
   bash -n "$SSH_SCAN_SCRIPT_PATH" || {
     err "SSH scan script has invalid Bash syntax: $SSH_SCAN_SCRIPT_PATH"
+    return 1
+  }
+  bash -n "$TARGETS_SELECT_SCRIPT_PATH" || {
+    err "targets select script has invalid Bash syntax: $TARGETS_SELECT_SCRIPT_PATH"
     return 1
   }
   python3 -c 'import ast, sys; ast.parse(open(sys.argv[1], "rb").read(), filename=sys.argv[1])' "$SSH_SCAN_PARSER_PATH" || {
@@ -604,6 +624,7 @@ apply_host() {
   install_atomic "$STAGED_PORT_SCAN" "$PORT_SCAN_SCRIPT_PATH" 0755
   install_atomic "$STAGED_SSH_SCAN" "$SSH_SCAN_SCRIPT_PATH" 0755
   install_atomic "$STAGED_SSH_SCAN_PARSER" "$SSH_SCAN_PARSER_PATH" 0755
+  install_atomic "$STAGED_TARGETS_SELECT" "$TARGETS_SELECT_SCRIPT_PATH" 0755
   install_atomic "$STAGED_UNIT" "$PMACCTD_UNIT_PATH" 0644
   install_atomic "$STAGED_CRON" "$CRON_FILE_PATH" 0644
 
@@ -653,7 +674,7 @@ destroy_host() {
   debug "destroy: validating inputs and module-owned paths"
   validate_inputs
   require_cmd systemctl
-  for path in "$PMACCTD_CONFIG_PATH" "$MAINTENANCE_SCRIPT_PATH" "$PORT_SCAN_SCRIPT_PATH" "$SSH_SCAN_SCRIPT_PATH" "$SSH_SCAN_PARSER_PATH" "$CRON_FILE_PATH" "$PMACCTD_UNIT_PATH"; do
+  for path in "$PMACCTD_CONFIG_PATH" "$MAINTENANCE_SCRIPT_PATH" "$PORT_SCAN_SCRIPT_PATH" "$SSH_SCAN_SCRIPT_PATH" "$SSH_SCAN_PARSER_PATH" "$TARGETS_SELECT_SCRIPT_PATH" "$CRON_FILE_PATH" "$PMACCTD_UNIT_PATH"; do
     if [ -L "$path" ]; then
       die "refusing symlink during destroy: $path"
     fi
@@ -668,7 +689,7 @@ destroy_host() {
   if [ -f "$PMACCTD_UNIT_PATH" ] && file_is_module_owned "$PMACCTD_UNIT_PATH"; then
     systemctl disable --now "$SERVICE_NAME" >/dev/null 2>&1 || true
   fi
-  for path in "$CRON_FILE_PATH" "$PMACCTD_UNIT_PATH" "$SSH_SCAN_PARSER_PATH" "$SSH_SCAN_SCRIPT_PATH" "$PORT_SCAN_SCRIPT_PATH" "$MAINTENANCE_SCRIPT_PATH" "$PMACCTD_CONFIG_PATH" "$STATE_FILE"; do
+  for path in "$CRON_FILE_PATH" "$PMACCTD_UNIT_PATH" "$TARGETS_SELECT_SCRIPT_PATH" "$SSH_SCAN_PARSER_PATH" "$SSH_SCAN_SCRIPT_PATH" "$PORT_SCAN_SCRIPT_PATH" "$MAINTENANCE_SCRIPT_PATH" "$PMACCTD_CONFIG_PATH" "$STATE_FILE"; do
     if [ -e "$path" ] && { [ "$path" = "$STATE_FILE" ] || file_is_module_owned "$path"; }; then
       rm -f "$path"
     fi

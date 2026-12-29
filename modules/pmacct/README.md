@@ -2,7 +2,7 @@
 
 Terraform module that installs and configures `pmacctd` on the on-premises Docker host to observe Transmission peer connection attempts (TCP SYN to destination port `51414` on `enp4s0`) and maintain a deduplicated local SQLite store of source IPs with their latest `last_seen` timestamp.
 
-The module renders all host artifacts, applies them transactionally through a staged host-apply orchestrator, verifies the running service and database schema, schedules a maintenance script that aggregates `pmacctd` raw rows into `peers`, prunes expired entries, reports unique-IP counts, and exports hourly peer IPs to `/tmp/ips.txt`, and schedules a lock-protected `nmap` port scanner that records open TCP ports per peer IP in a SQLite `ports` table. It also installs a manually invoked, lock-protected SSH reconnaissance utility that runs `nmap` NSE `ssh-auth-methods`, records SSH version and password-capable targets in SQLite `targets`, and removes unreachable hosts from `ports` and `targets`.
+The module renders all host artifacts, applies them transactionally through a staged host-apply orchestrator, verifies the running service and database schema, schedules a maintenance script that aggregates `pmacctd` raw rows into `peers`, prunes expired entries, reports unique-IP counts, and exports hourly peer IPs to `/tmp/ips.txt`, and schedules a lock-protected `nmap` port scanner that records open TCP ports per peer IP in a SQLite `ports` table. It also installs a manually invoked, lock-protected SSH reconnaissance utility that runs `nmap` NSE `ssh-auth-methods`, records SSH version and password-capable targets in SQLite `targets`, and removes unreachable hosts from `ports` and `targets`. A small manually invoked targets-selection CLI reads `targets` read-only and atomically exports IPs for a chosen port to a file.
 
 ## How It Works
 
@@ -23,6 +23,7 @@ The module renders all host artifacts, applies them transactionally through a st
   3. `/usr/local/sbin/pmacct-port-scan`.
 - The port scanner maintains a PID lock at `/tmp/pmacct-port-scan.lock`, rotates `/tmp/ips_pending.txt` to `/tmp/ips_checked.txt`, replaces `/tmp/ips_pending.txt` with the fresh `/tmp/ips.txt` export, runs `nmap` against the configured `scan_ports`, parses open TCP ports from grepable output, and upserts `(ip, port, checked_at)` rows into SQLite `ports`.
 - The manual SSH scan utility `/usr/local/sbin/pmacct-ssh-scan` (not scheduled by cron) locks `/tmp/pmacct-ssh-scan.lock`, extracts IPs from `ports WHERE port = 22` to `/tmp/ips_22.txt`, runs `nmap -Pn -n -p22 -sV --script ssh-auth-methods --script-args="ssh.user=andrei" --host-timeout 120s --script-timeout 60s -iL /tmp/ips_22.txt -oX /tmp/ips_22.xml`, and delegates XML parsing/persistence to `/usr/local/sbin/pmacct-ssh-scan-parse`.
+- The manual targets-selection utility `/usr/local/sbin/pmacct-targets-select` (not scheduled by cron) reads SQLite `targets` read-only for a requested port (default `22`) and atomically writes matching IPs, one per line, to an output file (default `/tmp/targets.txt`).
 - `pmacctd` runs as a module-owned `pmacctd.service` with `Restart=on-failure`, minimal `CAP_NET_RAW` capabilities, systemd hardening, and journald logging.
 - Preflight, apply, rollback, and destroy are implemented in `/var/lib/pmacct/rendered/host-apply.sh`. Preflight is read-only; apply snapshots prior module files/state, stops the running service while applying the SQLite schema (preventing pmacctd write-lock contention), and rolls back on failure; destroy removes module-owned files and stops/disables the module-owned service while preserving SQLite data.
 
@@ -39,6 +40,8 @@ The module renders all host artifacts, applies them transactionally through a st
 | Port scanner script | `/usr/local/sbin/pmacct-port-scan` |
 | SSH scan utility (manual) | `/usr/local/sbin/pmacct-ssh-scan` |
 | SSH scan parser helper | `/usr/local/sbin/pmacct-ssh-scan-parse` |
+| Targets selection utility (manual) | `/usr/local/sbin/pmacct-targets-select` |
+| Targets selection default output | `/tmp/targets.txt` |
 | SSH scan lock file | `/tmp/pmacct-ssh-scan.lock` |
 | SSH scan input/output | `/tmp/ips_22.txt`, `/tmp/ips_22.xml` |
 | Port scanner lock file | `/tmp/pmacct-port-scan.lock` |
@@ -198,7 +201,7 @@ The BPF filter is derived from `peer_port` and is not a free-form input.
 | `retention_hours` | Applied retention period in hours |
 | `pmacctd_service_enabled` | Whether the `pmacctd` systemd service is enabled |
 | `host_changes_applied` | Whether host changes applied and verified successfully |
-| `managed_files` | Persistent module-managed configuration/script/helper/cron/unit files (including `/usr/local/sbin/pmacct-port-scan`, `/usr/local/sbin/pmacct-ssh-scan`, and `/usr/local/sbin/pmacct-ssh-scan-parse`) |
+| `managed_files` | Persistent module-managed configuration/script/helper/cron/unit files (including `/usr/local/sbin/pmacct-port-scan`, `/usr/local/sbin/pmacct-ssh-scan`, `/usr/local/sbin/pmacct-ssh-scan-parse`, and `/usr/local/sbin/pmacct-targets-select`) |
 
 Live unique-IP counts and port results are queried through SQLite/maintenance CLI rather than Terraform outputs.
 
@@ -332,6 +335,34 @@ sudo /usr/local/sbin/pmacct-ssh-scan
   ```
   `-v`/`--verbose` enables stderr diagnostics for lock, extraction, scan, and parser/transaction stages; when the orchestrator runs with `--verbose`, it also passes `--verbose` to the parser. `-h`/`--help` is side-effect free and exits `0`.
 
+## Targets Selection Utility
+
+The installed utility is `/usr/local/sbin/pmacct-targets-select` (manual only, not referenced by cron):
+
+```bash
+# Select targets for the default port 22 into the default output /tmp/targets.txt
+/usr/local/sbin/pmacct-targets-select
+# targets: port=22 count=N output=/tmp/targets.txt
+
+# Select targets for a specific port and output path
+/usr/local/sbin/pmacct-targets-select --port 80 -o /tmp/targets-80.txt
+/usr/local/sbin/pmacct-targets-select --port=22 --output=/tmp/targets.txt
+
+# Verbose diagnostics on stderr (never prints selected IP lists)
+/usr/local/sbin/pmacct-targets-select -v --port 22 -o /tmp/targets.txt
+
+# Side-effect-free usage/help
+/usr/local/sbin/pmacct-targets-select --help
+```
+
+- **Options and defaults**: `--port PORT` (integer `1..65535`, default `22`); `-o PATH` / `--output PATH` (default `/tmp/targets.txt`); `-v`/`--verbose`; `-h`/`--help`. `--port=PORT` and `--output=PATH` forms are also accepted. Unknown options, missing option values, invalid port values, and unexpected positional arguments print an error and exit `2`. Runtime failures (database, table, query, output path/permissions) exit `1`; help and success exit `0`.
+- **Data behavior**: queries `targets` read-only with `SELECT ip FROM targets WHERE port = <validated integer>` and writes one IP per line without an ordering guarantee. No rows matching the port produces an empty output file and exit `0`; existing `acct`, `peers`, `ports`, and `targets` rows are never modified.
+- **Atomic output**: writes a `0600` temporary file in the output destination directory and renames it into place with `mv -f`. An existing regular file is replaced atomically; on failure an existing output file is left untouched and temporary files are cleaned up.
+- **Output path safety**: rejects an output path that is a symlink (including dangling), directory, or non-regular file; rejects missing, non-writable, or non-searchable parent directories; and rejects paths resolving to the SQLite database path (including via a symlinked directory). The default `/tmp/targets.txt` is runtime output and is not tracked in Terraform state or removed by destroy.
+- **Privileges**: the utility does not require root. Access is governed by filesystem permissions: the caller must be able to read the SQLite database and write the output directory. Because host apply creates the database root-owned `0600`, non-root invocations fail with a clear permission error unless read access is granted separately.
+- **Logging**: success prints the concise stdout status line `targets: port=<PORT> count=<N> output=<PATH>`; `-v`/`--verbose` adds diagnostics to stderr only. Neither mode logs selected IP addresses or database row contents.
+- **Lifecycle integration**: rendered to `/var/lib/pmacct/rendered/pmacct-targets-select`, installed/verified/snapshotted/rolled back/removed by `host-apply.sh` (ownership, executable mode, and `bash -n` syntax check), included in `managed_files` and `apply_triggers`, and requires `sqlite3` plus standard coreutils.
+
 ## Host Apply CLI
 
 The staged orchestrator is `/var/lib/pmacct/rendered/host-apply.sh`:
@@ -365,6 +396,7 @@ OS package installation/upgrade is out of scope; preflight verifies prerequisite
 - The scanner rejects symlinks/non-regular files, acquires the lock atomically/no-clobber, and suppresses nmap's own verbose output. Default and `-v`/`--verbose` diagnostics emit only stages/paths/counts and errors to stderr; IP lists, XML content, and secrets are never logged.
 - All generated scripts provide side-effect-free `-h`/`--help` with allowed parameters and examples; verbose logging is opt-in via `-v`/`--verbose` and writes to stderr so stdout/JSON contracts remain unchanged.
 - The manual SSH scan utility applies the same lock/symlink/root-owned `0600` `/tmp` protections, uses parameterized SQLite statements in the Python helper, never emits IP lists in logs, and is not scheduled by cron.
+- The targets-selection utility opens SQLite read-only, validates `--port` as a strict decimal integer `1..65535`, writes outputs atomically with mode `0600` from `umask 077` temporary files, rejects symlink/non-regular output paths and paths resolving to the database, and never logs selected IP lists or DB contents.
 - `scan_ports` is intentionally passed to nmap without Terraform validation per documented waiver; operator is responsible for valid syntax.
 - `pmacctd` runs under a hardened systemd unit with `Restart=on-failure`, `NoNewPrivileges=true`, minimal `CAP_NET_RAW` capabilities, `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, and `ReadWritePaths` limited to the SQLite directory.
 - Input paths, interface, port, retention range, and cron schedule are validated in Terraform and revalidated in shell preflight/apply.
@@ -382,4 +414,4 @@ terraform validate
 terraform plan -input=false -out=/tmp/opencode/pmacct.tfplan
 ```
 
-Use a non-`.tf` plan file path so Terraform does not load the binary plan as configuration. Template syntax can be checked after rendering with `bash -n` on `pmacct-peer-maintenance`, `pmacct-port-scan`, `pmacct-ssh-scan`, and `host-apply.sh`, Python syntax check on `pmacct-ssh-scan-parse`, `sh -n` on the cron file, and SQLite behavior plus scanner lock/rotation/parser/upsert and SSH lock/extraction/XML/parser/transaction behavior can be tested with `sqlite3` and controlled temporary fixtures.
+Use a non-`.tf` plan file path so Terraform does not load the binary plan as configuration. Template syntax can be checked after rendering with `bash -n` on `pmacct-peer-maintenance`, `pmacct-port-scan`, `pmacct-ssh-scan`, `pmacct-targets-select`, and `host-apply.sh`, Python syntax check on `pmacct-ssh-scan-parse`, `sh -n` on the cron file, and SQLite behavior plus scanner lock/rotation/parser/upsert, SSH lock/extraction/XML/parser/transaction, and targets-selection CLI/query/output-safety behavior can be tested with `sqlite3` and controlled temporary fixtures.
