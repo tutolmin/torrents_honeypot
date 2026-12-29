@@ -33,3 +33,4 @@ Track all infrastructure compositions and their current status.
 | transmission-quickfix-20261226-173451 | quick | .infrakit_tracks/tracks/transmission-quickfix-20261226-173451/ | ✅ done | 2026-12-26 |
 | pmacct-quickfix-20261229-134214 | quick | .infrakit_tracks/tracks/pmacct-quickfix-20261229-134214/ | ✅ done | 2026-12-29 |
 | transmission-quickfix-20261228-154155 | quick | .infrakit_tracks/tracks/transmission-quickfix-20261228-154155/ | ✅ done | 2026-12-28 |
+| pmacct-quickfix-20261229-143824 | quick | .infrakit_tracks/tracks/pmacct-quickfix-20261229-143824/ | ✅ done | 2026-12-29 |

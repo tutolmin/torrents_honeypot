@@ -22,7 +22,7 @@ The module renders all host artifacts, applies them transactionally through a st
   2. `pmacct-peer-maintenance export --window 1h --output /tmp/ips.txt`;
   3. `/usr/local/sbin/pmacct-port-scan`.
 - The port scanner maintains a PID lock at `/tmp/pmacct-port-scan.lock`, rotates `/tmp/ips_pending.txt` to `/tmp/ips_checked.txt`, replaces `/tmp/ips_pending.txt` with the fresh `/tmp/ips.txt` export, runs `nmap` against the configured `scan_ports`, parses open TCP ports from grepable output, and upserts `(ip, port, checked_at)` rows into SQLite `ports`.
-- The manual SSH scan utility `/usr/local/sbin/pmacct-ssh-scan` (not scheduled by cron) locks `/tmp/pmacct-ssh-scan.lock`, extracts IPs from `ports WHERE port = 22` to `/tmp/ips_22.txt`, runs `nmap -p22 -sV --script ssh-auth-methods --script-args="ssh.user=andrei" --host-timeout 120s --script-timeout 60s -iL /tmp/ips_22.txt -oX /tmp/ips_22.xml`, and delegates XML parsing/persistence to `/usr/local/sbin/pmacct-ssh-scan-parse`.
+- The manual SSH scan utility `/usr/local/sbin/pmacct-ssh-scan` (not scheduled by cron) locks `/tmp/pmacct-ssh-scan.lock`, extracts IPs from `ports WHERE port = 22` to `/tmp/ips_22.txt`, runs `nmap -Pn -n -p22 -sV --script ssh-auth-methods --script-args="ssh.user=andrei" --host-timeout 120s --script-timeout 60s -iL /tmp/ips_22.txt -oX /tmp/ips_22.xml`, and delegates XML parsing/persistence to `/usr/local/sbin/pmacct-ssh-scan-parse`.
 - `pmacctd` runs as a module-owned `pmacctd.service` with `Restart=on-failure`, minimal `CAP_NET_RAW` capabilities, systemd hardening, and journald logging.
 - Preflight, apply, rollback, and destroy are implemented in `/var/lib/pmacct/rendered/host-apply.sh`. Preflight is read-only; apply snapshots prior module files/state, stops the running service while applying the SQLite schema (preventing pmacctd write-lock contention), and rolls back on failure; destroy removes module-owned files and stops/disables the module-owned service while preserving SQLite data.
 
@@ -99,11 +99,11 @@ SSH probing is **manual only** and is never scheduled by cron. Run `/usr/local/s
 2. It extracts distinct `ip` values from `ports WHERE port = 22` into `/tmp/ips_22.txt` (root-owned `0600`). If there are no port-22 rows, it writes an empty file, skips nmap, leaves the database unchanged, and exits `0`. To have port-22 candidates, the port scanner's `scan_ports` must include `22` (the default).
 3. It runs:
    ```bash
-   nmap -p22 -sV --script ssh-auth-methods --script-args="ssh.user=andrei" \
+   nmap -Pn -n -p22 -sV --script ssh-auth-methods --script-args="ssh.user=andrei" \
      --host-timeout 120s --script-timeout 60s \
      -iL /tmp/ips_22.txt -oX /tmp/ips_22.xml
    ```
-   Per-host and per-script timeouts bound unresponsive hosts. Timed-out or missing results are treated as unavailable.
+   `-Pn` skips host-discovery probes and `-n` disables DNS resolution to speed up scans. Per-host and per-script timeouts bound unresponsive hosts. Timed-out or missing results are treated as unavailable.
 4. `pmacct-ssh-scan-parse` parses the XML and considers a host **available** only when the host is `up`, TCP port 22 is `open`, and an `ssh-auth-methods` NSE result is present. It captures the port-22 service product and version (`product` + `version`, trimmed) and records the reported auth methods.
 5. In one `BEGIN IMMEDIATE` transaction:
    - deletes all existing `targets` rows with `port = 22` and rebuilds the current port-22 target set;
@@ -129,7 +129,7 @@ TCP SYN to peer_port
         │
         ▼  same cron run: pmacct-port-scan rotation/exclusion + nmap
       ports (ip, port, checked_at) ── port = 22 ──▶ manual pmacct-ssh-scan
-                                                          │ nmap -p22 -sV + ssh-auth-methods
+                                                          │ nmap -Pn -n -p22 -sV + ssh-auth-methods
                                                           ▼
                                                        targets (password-capable SSH hosts)
 ```
@@ -306,9 +306,9 @@ sudo /usr/local/sbin/pmacct-ssh-scan
 - Extracts unique IPs from `SELECT DISTINCT ip FROM ports WHERE port = 22 ORDER BY ip` into `/tmp/ips_22.txt` (root-owned `0600`, symlink/non-regular rejected, written atomically). If no port-22 rows exist, an empty `/tmp/ips_22.txt` is created, `nmap` is skipped, the database is unchanged, and the utility exits `0`.
 - Runs:
   ```bash
-  nmap -p22 -sV --script ssh-auth-methods --script-args="ssh.user=andrei" --host-timeout 120s --script-timeout 60s -iL /tmp/ips_22.txt -oX /tmp/ips_22.xml
+  nmap -Pn -n -p22 -sV --script ssh-auth-methods --script-args="ssh.user=andrei" --host-timeout 120s --script-timeout 60s -iL /tmp/ips_22.txt -oX /tmp/ips_22.xml
   ```
-  `/tmp/ips_22.xml` is pre-created/validated as root-owned `0600` and symlink/non-regular paths are rejected. Nmap failure leaves the database unchanged.
+  `-Pn` treats all listed targets as up and skips host-discovery probes, while `-n` disables reverse-DNS resolution. `/tmp/ips_22.xml` is pre-created/validated as root-owned `0600` and symlink/non-regular paths are rejected. Nmap failure leaves the database unchanged.
 - `nmap` has native per-host (`--host-timeout 120s`) and NSE per-script (`--script-timeout 60s`) limits so an unresponsive host or hung `ssh-auth-methods` probe cannot block the scan indefinitely. A timed-out host lacks the required `up` + open-port-22 + `ssh-auth-methods` result and is treated as unavailable by the parser (removed from `ports`/`targets`, not added to `targets`).
 - The Python helper parses the XML with `xml.etree.ElementTree`: host status, open TCP port 22, `service` `product` + `version` (trimmed, empty if unknown), and all `ssh-auth-methods` `<table>`/`<elem>` methods. A host is available only when it is `up`, port 22 is `open`, and an `ssh-auth-methods` result is present; otherwise it is unavailable.
 - In one `BEGIN IMMEDIATE` SQLite transaction with `busy_timeout=5000`:

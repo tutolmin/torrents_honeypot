@@ -66,8 +66,9 @@ Behavior:
   - Acquires /tmp/pmacct-ssh-scan.lock atomically; exits 3 if another scan is active.
   - Extracts unique IPs from ports WHERE port = 22 into /tmp/ips_22.txt; skips nmap
     and exits 0 when there are no targets.
-  - Runs nmap -p22 -sV --script ssh-auth-methods (host timeout 120s, script timeout
-    60s) into /tmp/ips_22.xml, then invokes pmacct-ssh-scan-parse.
+  - Runs nmap -Pn -n -p22 -sV --script ssh-auth-methods (host timeout 120s, script
+    timeout 60s) into /tmp/ips_22.xml, then invokes pmacct-ssh-scan-parse.
+    -Pn skips host-discovery probes and -n disables DNS resolution.
   - Parser updates targets for currently password-capable SSH hosts and removes
     unavailable hosts from ports/targets; logs counts only, never IP lists or XML.
 
@@ -219,7 +220,7 @@ prepare_xml_output() {
 run_scan() {
   debug "starting nmap SSH scan: targets=$TARGET_COUNT host_timeout=$HOST_TIMEOUT script_timeout=$SCRIPT_TIMEOUT"
   prepare_xml_output
-  if ! nmap -p22 -sV --script ssh-auth-methods --script-args="ssh.user=andrei" --host-timeout "$HOST_TIMEOUT" --script-timeout "$SCRIPT_TIMEOUT" -iL /tmp/ips_22.txt -oX /tmp/ips_22.xml >/dev/null 2>&1; then
+  if ! nmap -Pn -n -p22 -sV --script ssh-auth-methods --script-args="ssh.user=andrei" --host-timeout "$HOST_TIMEOUT" --script-timeout "$SCRIPT_TIMEOUT" -iL /tmp/ips_22.txt -oX /tmp/ips_22.xml >/dev/null 2>&1; then
     die "nmap SSH scan failed."
   fi
   validate_regular_path "$XML_FILE" "nmap XML output"
